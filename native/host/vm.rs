@@ -2,33 +2,33 @@
 //! WASI, block disk, atomic IRQ delivery, `vsock`, `kwtty`, `9p2000.L`, Cranelift guest JIT,
 //! `StoreLimits`, `epoch_interruption`, and optional Landlock self-sandboxing.
 
-use crate::cache::{
-    DEFAULT_UNKERNEL_VERSION, KernelCacheMode, default_cache_dir, prepare_artifacts_for_cpus,
+use crate::host::cache::{
+    default_cache_dir, prepare_artifacts_for_cpus, KernelCacheMode, DEFAULT_UNKERNEL_VERSION,
 };
-use crate::disk::{BlockDevice, DiskOverlay, DiskOverlayIndex, create_disk_from_kwsparse};
-use crate::fs9p::{P9_VSOCK_PORT, P9Server, WorkspaceDiff, WorkspaceSnapshot};
-use crate::jit::{JitStats, SharedJitState, TaskJitState};
-use crate::kwtty::{
-    ExecOptions, ExecResult, exec_subprocess, run_interactive_pty, run_stdio_pipes,
+use crate::host::disk::{create_disk_from_kwsparse, BlockDevice, DiskOverlay, DiskOverlayIndex};
+use crate::host::jit::{JitStats, SharedJitState, TaskJitState};
+use crate::host::kwtty::{
+    exec_subprocess, run_interactive_pty, run_stdio_pipes, ExecOptions, ExecResult,
 };
-use crate::sandbox::{
-    SandboxPathGrant, SandboxStatus, apply_landlock, fill_random, init_rss_handle, peak_rss_mib,
+use crate::host::sandbox::{
+    apply_landlock, fill_random, init_rss_handle, peak_rss_mib, SandboxPathGrant, SandboxStatus,
 };
-use crate::vsock::VsockHost;
+use crate::host::shares;
+use crate::host::vsock::VsockHost;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+    AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wasmtime::error::Context;
 use wasmtime::{
-    Caller, Config, Engine, Global, Instance, InstancePre, Linker, MemoryType, Module, Result,
-    SharedMemory, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline, Val, bail, format_err,
+    bail, format_err, Caller, Config, Engine, Global, Instance, InstancePre, Linker, MemoryType,
+    Module, Result, SharedMemory, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline, Val,
 };
 
 // WASI constants
@@ -104,49 +104,21 @@ pub struct MountSpec {
     pub host_path: PathBuf,
     pub guest_path: String,
     pub read_only: bool,
-    /// Stage all guest writes/deletes/renames in a pure-Rust in-memory Copy-on-Write overlay
-    /// without mutating `host_path` (supports `diff`, `snapshot`, `commit`, and `discard`).
-    pub copy_on_write: bool,
 }
 
 impl MountSpec {
-    /// Parse `HOST_DIR:GUEST_PATH[:ro|rw|cow]` (supports Windows drive letters like `C:\work:/workspace:cow`).
+    /// Parse `HOST_DIR:GUEST_PATH[:ro|rw]`.
     pub fn parse(spec: &str) -> Result<Self> {
-        let bytes = spec.as_bytes();
-        let prefix_len = if bytes.len() >= 6
-            && &bytes[..4] == b"\\\\?\\"
-            && bytes[4].is_ascii_alphabetic()
-            && bytes[5] == b':'
-        {
-            6
-        } else if bytes.len() >= 2
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
-        {
-            2
-        } else {
-            0
+        let parts: Vec<&str> = spec.split(':').collect();
+        let (host_path, guest_path, read_only) = match parts[..] {
+            [host, guest] | [host, guest, "rw"] => (host, guest, false),
+            [host, guest, "ro"] => (host, guest, true),
+            _ => bail!("{spec:?} is not HOST_DIR:GUEST_PATH, with :ro or :rw after it or not"),
         };
-
-        let parts: Vec<&str> = spec[prefix_len..].split(':').collect();
-        if parts.len() < 2 || parts.len() > 3 {
-            bail!("invalid mount spec {spec:?} (expected HOST_DIR:GUEST_PATH[:ro|rw|cow])");
-        }
-        let (read_only, copy_on_write) = match parts.get(2).copied() {
-            None | Some("rw") => (false, false),
-            Some("ro") => (true, false),
-            Some("cow") => (false, true),
-            Some(other) => {
-                bail!("invalid mount mode {other:?} (expected 'ro', 'rw', or 'cow')")
-            }
-        };
-        let host_path = format!("{}{}", &spec[..prefix_len], parts[0]);
         Ok(Self {
             host_path: PathBuf::from(host_path),
-            guest_path: parts[1].to_string(),
+            guest_path: guest_path.to_string(),
             read_only,
-            copy_on_write,
         })
     }
 }
@@ -175,8 +147,6 @@ pub struct VmConfig {
     pub data_disk_ro: bool,
     /// Keep writes to `data_disk` in an in-memory 4 KiB COW overlay (never mutates host file).
     pub data_disk_snapshot: bool,
-    /// Optional pre-populated [`WorkspaceSnapshot`] overlays seeded onto matching `:cow` mounts.
-    pub workspace_snapshots: Vec<WorkspaceSnapshot>,
     pub vm_timeout: Option<Duration>,
     pub sandbox: bool,
     pub require_sandbox: bool,
@@ -201,7 +171,6 @@ impl Default for VmConfig {
             data_disk: None,
             data_disk_ro: false,
             data_disk_snapshot: false,
-            workspace_snapshots: Vec::new(),
             vm_timeout: None,
             sandbox: false,
             require_sandbox: false,
@@ -306,8 +275,8 @@ impl RamSnapshot {
 
     /// Save this live-RAM checkpoint to a gzip-compressed `.ukram` file on disk.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
-        use flate2::Compression;
         use flate2::write::GzEncoder;
+        use flate2::Compression;
 
         let path = path.as_ref();
         let parent = path
@@ -1367,7 +1336,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let Some(vsock) = vsock else {
                 return -ENODEV;
             };
-            let h = crate::vsock::VSOCK_HEADER_SIZE;
+            let h = crate::host::vsock::VSOCK_HEADER_SIZE;
             let Some(header) = vm.buffer(hdr_ptr as u64, h as u64, h) else {
                 return -EIO;
             };
@@ -1395,7 +1364,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "wasm_driver_vsock_recv",
         |caller: Caller<'_, TaskStore>, buf_ptr: i64, max: i32| -> i32 {
             let vm = &caller.data().vm;
-            let limit = MAX_PACKET_BYTES + crate::vsock::VSOCK_HEADER_SIZE;
+            let limit = MAX_PACKET_BYTES + crate::host::vsock::VSOCK_HEADER_SIZE;
             if max < 0
                 || (buf_ptr != 0
                     && vm
@@ -1439,8 +1408,11 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "kw_host_jit_compile",
         |mut caller: Caller<'_, TaskStore>, ptr: i64, len: i64, slot: i32, flags: i32| -> i32 {
             let vm = caller.data().vm.clone();
-            let Some(range) = vm.buffer(ptr as u64, len as u64, crate::jit::MAX_JIT_MODULE_BYTES)
-            else {
+            let Some(range) = vm.buffer(
+                ptr as u64,
+                len as u64,
+                crate::host::jit::MAX_JIT_MODULE_BYTES,
+            ) else {
                 return -1;
             };
             if !vm.cpus[caller.data().cpu_id].jit.accepts(range.len()) {
@@ -2129,12 +2101,12 @@ fn instantiate_for_task(
         if vm.exited.load(Ordering::SeqCst) {
             return Err(format_err!("vm_exited"));
         }
-        if let Some(dl) = vm.vm_deadline
-            && Instant::now() >= dl
-        {
-            vm.timed_out.store(true, Ordering::SeqCst);
-            vm.trigger_exit(124);
-            return Err(format_err!("vm_timeout"));
+        if let Some(dl) = vm.vm_deadline {
+            if Instant::now() >= dl {
+                vm.timed_out.store(true, Ordering::SeqCst);
+                vm.trigger_exit(124);
+                return Err(format_err!("vm_timeout"));
+            }
         }
         Ok(UpdateDeadline::Continue(1))
     });
@@ -2161,16 +2133,16 @@ fn instantiate_for_task(
             _ => 0,
         })
         .unwrap_or(0);
-    if vm.irq_addr.load(Ordering::Acquire) == 0
-        && let Some(g) = instance.get_global(&mut store, "wasm_host_irqs")
-    {
-        let addr = match g.get(&mut store) {
-            Val::I32(v) => v as u32 as usize,
-            Val::I64(v) => v as usize,
-            _ => 0,
-        };
-        if addr != 0 {
-            vm.irq_addr.store(addr, Ordering::Release);
+    if vm.irq_addr.load(Ordering::Acquire) == 0 {
+        if let Some(g) = instance.get_global(&mut store, "wasm_host_irqs") {
+            let addr = match g.get(&mut store) {
+                Val::I32(v) => v as u32 as usize,
+                Val::I64(v) => v as usize,
+                _ => 0,
+            };
+            if addr != 0 {
+                vm.irq_addr.store(addr, Ordering::Release);
+            }
         }
     }
 
@@ -2265,10 +2237,10 @@ fn load_cached_artifacts(
         bundle_pin: std::env::var("UNKERNEL_RS_BUNDLE_SHA256").ok(),
     };
 
-    if !cfg.rebuild_cache
-        && let Some(hit) = cache.lock().unwrap().get(&key).cloned()
-    {
-        return Ok((hit, 0));
+    if !cfg.rebuild_cache {
+        if let Some(hit) = cache.lock().unwrap().get(&key).cloned() {
+            return Ok((hit, 0));
+        }
     }
 
     let resolved = prepare_artifacts_for_cpus(
@@ -2300,7 +2272,6 @@ fn load_cached_artifacts(
 pub struct Vm {
     state: Arc<VmState>,
     vsock: Arc<VsockHost>,
-    p9: Arc<P9Server>,
     boot_config: VmConfig,
     sandbox_status: SandboxStatus,
     timings: BootTimings,
@@ -2340,7 +2311,6 @@ impl Vm {
 
         // Keep the effective runtime policy and clear transient snapshot payloads.
         let mut boot_config = cfg.clone();
-        boot_config.workspace_snapshots.clear();
 
         let engine = shared_engine()?;
 
@@ -2379,7 +2349,7 @@ impl Vm {
         let mut grants = Vec::with_capacity(cfg.mounts.len());
         for m in &cfg.mounts {
             if !m.host_path.exists() {
-                if !m.read_only && !m.copy_on_write {
+                if !m.read_only {
                     std::fs::create_dir_all(&m.host_path).with_context(|| {
                         format!("create mount directory {}", m.host_path.display())
                     })?;
@@ -2389,7 +2359,7 @@ impl Vm {
             }
             grants.push(SandboxPathGrant {
                 path: m.host_path.clone(),
-                read_only: m.read_only || m.copy_on_write,
+                read_only: m.read_only,
             });
         }
 
@@ -2398,13 +2368,13 @@ impl Vm {
 
         let pages = cfg.memory_mib * 16; // 64 KiB Wasm pages
         let memory_bytes = (pages as usize) * 65536;
-        if let Some(snap) = ram_restore
-            && snap.memory_bytes != memory_bytes
-        {
-            bail!(
+        if let Some(snap) = ram_restore {
+            if snap.memory_bytes != memory_bytes {
+                bail!(
                 "RAM snapshot memory size ({} bytes) does not match VM config ({memory_bytes} bytes)",
                 snap.memory_bytes
             );
+            }
         }
         let memory = SharedMemory::new(&engine, MemoryType::shared(pages, pages))?;
 
@@ -2467,14 +2437,14 @@ impl Vm {
         }
 
         let vsock = VsockHost::new(state.irq_callback(IRQ_VSOCK_BIT));
-        if let Some(snap) = ram_restore
-            && let Some((cid, rx_max)) = snap.vsock_init
-        {
-            vsock.driver_init(cid, rx_max);
+        if let Some(snap) = ram_restore {
+            if let Some((cid, rx_max)) = snap.vsock_init {
+                vsock.driver_init(cid, rx_max);
+            }
         }
         *state.vsock.lock().unwrap() = Some(vsock.clone());
 
-        let p9 = P9Server::attach(&vsock);
+        shares::Guest::listen(&vsock);
 
         // Apply optional Linux Landlock self-sandboxing inside a dedicated per-VM worker-spawner
         // thread so all vCPU/boot/epoch workers inherit confinement while leaving the caller thread
@@ -2618,26 +2588,9 @@ impl Vm {
         }
         let ready_ms = t_boot.elapsed().as_millis() as u64;
 
-        // Mount configured host directories via 9P2000.L over vsock (including :cow overlays)
-        for m in &cfg.mounts {
-            let want = m.guest_path.trim_end_matches('/');
-            let snap = cfg
-                .workspace_snapshots
-                .iter()
-                .find(|s| s.guest_path.trim_end_matches('/') == want);
-            if let Err(e) = p9.mount_with_image_metadata(
-                &vsock,
-                &m.host_path,
-                &m.guest_path,
-                m.read_only,
-                m.copy_on_write || snap.is_some(),
-                snap,
-                None,
-                15_000,
-            ) {
-                state.stop_workers(1);
-                return Err(e);
-            }
+        for mount in &cfg.mounts {
+            shares::mount(&vsock, &mount.host_path, &mount.guest_path, mount.read_only)
+                .inspect_err(|_| state.stop_workers(1))?;
         }
 
         let timings = BootTimings {
@@ -2652,7 +2605,6 @@ impl Vm {
         Ok(Self {
             state,
             vsock,
-            p9,
             boot_config,
             sandbox_status,
             timings,
@@ -2672,30 +2624,6 @@ impl Vm {
             bail!("VM timed out (epoch interrupted)");
         }
         res
-    }
-
-    /// Dynamically mount an additional host directory at runtime via 9P2000.L.
-    pub fn mount(
-        &self,
-        host_path: &std::path::Path,
-        guest_path: &str,
-        read_only: bool,
-    ) -> Result<()> {
-        self.p9
-            .mount_in_guest(&self.vsock, host_path, guest_path, read_only, 15_000)
-    }
-
-    /// Dynamically mount an additional host directory in copy-on-write (`:cow`) staging mode.
-    pub fn mount_cow(&self, host_path: &std::path::Path, guest_path: &str) -> Result<()> {
-        self.p9.mount_in_guest_ext(
-            &self.vsock,
-            host_path,
-            guest_path,
-            false,
-            true,
-            None,
-            15_000,
-        )
     }
 
     /// Capture a full live-RAM kernel checkpoint via `unkernel`'s cooperative `wasm_snapshot_point`
@@ -2763,8 +2691,8 @@ impl Vm {
         &self,
         guest_port: u16,
         timeout: Duration,
-    ) -> Result<crate::vsock::VsockStream> {
-        crate::kwtty::connect_guest_tcp(&self.vsock, guest_port, timeout)
+    ) -> Result<crate::host::vsock::VsockStream> {
+        crate::host::kwtty::connect_guest_tcp(&self.vsock, guest_port, timeout)
     }
 
     /// Open a raw host→guest `vsock` stream to `guest_port` (CID 3).
@@ -2772,7 +2700,7 @@ impl Vm {
         &self,
         guest_port: u32,
         timeout: Duration,
-    ) -> Result<crate::vsock::VsockStream> {
+    ) -> Result<crate::host::vsock::VsockStream> {
         self.vsock
             .connect(guest_port, timeout)
             .map_err(|e| format_err!("vsock connect(port={guest_port}): {e}"))
@@ -2780,42 +2708,8 @@ impl Vm {
 
     /// Listen on host `vsock` `port` (CID 2) for incoming connections from guest programs
     /// (e.g. `kwbox vsock connect <port>`).
-    pub fn vsock_listen(&self, port: u32) -> crate::vsock::VsockListener {
-        crate::vsock::VsockListener::bind(&self.vsock, port)
-    }
-
-    /// Return the pending created/modified/deleted file diff for a `:cow` workspace mount.
-    pub fn workspace_diff(&self, guest_path: &str) -> Result<WorkspaceDiff> {
-        self.p9.diff_workspace(guest_path)
-    }
-
-    /// Return pending diffs for all `:cow` workspace mounts.
-    pub fn diff_all_workspaces(&self) -> Vec<WorkspaceDiff> {
-        self.p9.diff_all_cow_workspaces()
-    }
-
-    /// Read the staged (or underlying host) bytes of `rel_path` inside a `:cow` workspace mount.
-    pub fn read_workspace_file(&self, guest_path: &str, rel_path: &str) -> Result<Option<Vec<u8>>> {
-        self.p9.read_workspace_file(guest_path, rel_path)
-    }
-
-    /// Commit staged `:cow` changes for `guest_path` back to the real host directory and return
-    /// the diff that was applied.
-    pub fn commit_workspace(&self, guest_path: &str) -> Result<WorkspaceDiff> {
-        self.p9.commit_workspace(guest_path)
-    }
-
-    /// Discard all staged `:cow` mutations for `guest_path`, rolling the workspace back to the
-    /// unmodified host directory contents and invalidating guest VFS dentries/page caches.
-    pub fn discard_workspace(&self, guest_path: &str) -> Result<()> {
-        self.p9.discard_workspace(guest_path)?;
-        if !self.state.exited.load(Ordering::SeqCst) {
-            let mut opts = ExecOptions::shell("echo 3 > /proc/sys/vm/drop_caches");
-            opts.user = Some("root".to_string());
-            opts.timeout_ms = Some(3_000);
-            let _ = exec_subprocess(&self.vsock, &opts);
-        }
-        Ok(())
+    pub fn vsock_listen(&self, port: u32) -> crate::host::vsock::VsockListener {
+        crate::host::vsock::VsockListener::bind(&self.vsock, port)
     }
 
     /// Attach an interactive PTY shell to host stdin/stdout.
@@ -2998,45 +2892,13 @@ mod tests {
         assert_eq!(rw.host_path, PathBuf::from("./work"));
         assert_eq!(rw.guest_path, "/workspace");
         assert!(!rw.read_only);
-        assert!(!rw.copy_on_write);
 
         let ro = MountSpec::parse("/tmp/src:/mnt/src:ro").unwrap();
         assert!(ro.read_only);
-        assert!(!ro.copy_on_write);
         assert_eq!(ro.guest_path, "/mnt/src");
-
-        let cow = MountSpec::parse("/tmp/src:/workspace:cow").unwrap();
-        assert!(!cow.read_only);
-        assert!(cow.copy_on_write);
-        assert_eq!(cow.guest_path, "/workspace");
-
-        let win_rw = MountSpec::parse(r"C:\work:/workspace").unwrap();
-        assert_eq!(win_rw.host_path, PathBuf::from(r"C:\work"));
-        assert_eq!(win_rw.guest_path, "/workspace");
-        assert!(!win_rw.read_only);
-        assert!(!win_rw.copy_on_write);
-
-        let win_ro = MountSpec::parse("C:/Users/me/repo:/workspace:ro").unwrap();
-        assert_eq!(win_ro.host_path, PathBuf::from("C:/Users/me/repo"));
-        assert_eq!(win_ro.guest_path, "/workspace");
-        assert!(win_ro.read_only);
-        assert!(!win_ro.copy_on_write);
-
-        let win_cow = MountSpec::parse(r"C:\work:/workspace:cow").unwrap();
-        assert_eq!(win_cow.host_path, PathBuf::from(r"C:\work"));
-        assert_eq!(win_cow.guest_path, "/workspace");
-        assert!(!win_cow.read_only);
-        assert!(win_cow.copy_on_write);
-
-        let win_verbatim = MountSpec::parse(r"\\?\C:\work:/workspace:rw").unwrap();
-        assert_eq!(win_verbatim.host_path, PathBuf::from(r"\\?\C:\work"));
-        assert_eq!(win_verbatim.guest_path, "/workspace");
-        assert!(!win_verbatim.read_only);
-        assert!(!win_verbatim.copy_on_write);
 
         assert!(MountSpec::parse("/only-one").is_err());
         assert!(MountSpec::parse("a:b:invalid").is_err());
-        assert!(MountSpec::parse(r"C:\only-drive").is_err());
     }
 
     #[test]
@@ -3136,12 +2998,11 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn sandboxed_vm_preserves_caller_thread_and_allows_cow_commit() -> Result<()> {
+    fn sandboxed_vm_preserves_caller_thread() -> Result<()> {
         let cached = default_cache_dir().join(format!("v{DEFAULT_UNKERNEL_VERSION}"));
         if !cached.join("unkernel.wasm").is_file() || !cached.join("alpine.erofs").is_file() {
             return Ok(());
         }
-        let work_dir = tempfile::tempdir()?;
         let outside_dir = tempfile::tempdir()?;
         let outside_file = outside_dir.path().join("probe.txt");
         std::fs::write(&outside_file, b"caller-ok")?;
@@ -3149,12 +3010,6 @@ mod tests {
         let vm = Vm::boot(VmConfig {
             offline: true,
             sandbox: true,
-            mounts: vec![MountSpec {
-                host_path: work_dir.path().to_path_buf(),
-                guest_path: "/work".to_string(),
-                read_only: false,
-                copy_on_write: true,
-            }],
             ..VmConfig::default()
         })?;
         let st = vm.sandbox_status().clone();
@@ -3165,17 +3020,9 @@ mod tests {
             );
         }
 
-        // Caller thread must remain unrestricted so host file operations & :cow commit succeed.
+        // Caller thread must remain unrestricted.
         assert_eq!(std::fs::read(&outside_file)?, b"caller-ok");
 
-        let res = vm.exec(&ExecOptions::shell("echo sandbox-cow > /work/out.txt"))?;
-        assert_eq!(res.exit_code, Some(0));
-        let diff = vm.commit_workspace("/work")?;
-        assert_eq!(diff.created, vec!["out.txt"]);
-        assert_eq!(
-            std::fs::read_to_string(work_dir.path().join("out.txt"))?.trim(),
-            "sandbox-cow"
-        );
         vm.shutdown();
         Ok(())
     }

@@ -5,7 +5,7 @@
 //! atomic wait semantics.
 
 use std::convert::Infallible;
-use wasm_encoder::reencode::{Error, Reencode, utils};
+use wasm_encoder::reencode::{utils, Error, Reencode};
 use wasm_encoder::{
     CodeSection, EntityType, ImportSection, Instruction, Module, TypeSection, ValType,
 };

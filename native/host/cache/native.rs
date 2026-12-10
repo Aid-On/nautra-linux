@@ -9,15 +9,9 @@ use wasmtime::{Engine, Module};
 const MAGIC: &[u8; 5] = b"UKCW2";
 const MAX_MODULE_BYTES: u64 = 256 << 20;
 
-#[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-use windows::user_key;
-
 fn regular_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
-    #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(
         &mut options,
         libc::O_NOFOLLOW | libc::O_NONBLOCK,
@@ -31,7 +25,6 @@ fn regular_file(path: &Path) -> io::Result<File> {
 
 // Keep the signing key outside the artifact cache. Racing first-time writers
 // publish it without replacement, then all read the same winning key.
-#[cfg(unix)]
 fn user_key() -> io::Result<hmac::Key> {
     use ring::rand::{SecureRandom, SystemRandom};
     use std::fs;
@@ -45,10 +38,10 @@ fn user_key() -> io::Result<hmac::Key> {
     if meta.uid() != uid || meta.mode() & 0o022 != 0 {
         return Err(io::Error::other("user home is not private to its owner"));
     }
-    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir)
-        && e.kind() != io::ErrorKind::AlreadyExists
-    {
-        return Err(e);
+    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir) {
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
     }
     let meta = fs::symlink_metadata(&dir)?;
     if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {

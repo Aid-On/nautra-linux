@@ -1,0 +1,58 @@
+// nautra-linux: boots Linux compiled to WebAssembly, for `nautra run --linux`.
+//
+// native/host.rs runs the guest beside this. What the guest asks of the
+// directories it was given comes here, one frame at a time, and src/share.almd
+// answers it.
+import process
+import self.share
+
+@extern(rs, "host", "gh_start")
+fn gh_start(nothing: Int) -> Int
+
+@extern(rs, "host", "gh_next")
+fn gh_next(nothing: Int) -> Bytes
+
+@extern(rs, "host", "gh_shares")
+fn gh_shares(nothing: Int) -> String
+
+@extern(rs, "host", "gh_taken")
+fn gh_taken(share: Int) -> Int
+
+@extern(rs, "host", "gh_answer")
+fn gh_answer(connection: Int, frame: Bytes) -> Int
+
+let ATTACH = 104
+
+fn shares_in(told: String) -> List[share.Share] = string.split(told, "\n") |> list.filter_map((line) => match string.split(line, " ") {
+  [number, kind, key] => int.parse(number)? |> option.map((id) => { id: id, key: key, read_only: kind != "rw" }),
+  _ => none,
+})
+
+effect fn main() -> Unit = {
+  let _ = gh_start(0)
+  var server = share.new()
+  var code: Int? = none
+  while option.is_none(code) {
+    let told = gh_next(0)
+    let who = bytes.get_i64_le(told, 0) ?? 0
+    let frame = bytes.slice(told, 8, bytes.len(told))
+    if who == 0 then {
+      code = some(bytes.get_i64_le(frame, 0) ?? 1)
+    } else if bytes.is_empty(frame) then { share.end(server, who) } else {
+      let attaches = bytes.get(frame, 4) == some(ATTACH)
+      let shares = if attaches then shares_in(gh_shares(0))
+      else []
+      let answer = share.answer(server, shares, who, frame)
+      if attaches then {
+        match share.given(server, who) {
+          some(given) => {
+            let _ = gh_taken(given.id)
+          },
+          none => (),
+        }
+      } else ()
+      let _ = gh_answer(who, answer)
+    }
+  }
+  process.exit(code ?? 1)
+}

@@ -1,15 +1,14 @@
+use crate::host::cache::{default_cache_dir, prepare_artifacts_for_cpus, KernelCacheMode};
+use crate::host::{ExecOptions, MountSpec, RamSnapshot, Vm, VmConfig};
 use clap::{Args, Parser, Subcommand};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use unkernel_rs::cache::{KernelCacheMode, default_cache_dir, prepare_artifacts_for_cpus};
-use unkernel_rs::{ExecOptions, MountSpec, RamSnapshot, Vm, VmConfig};
-use wasmtime::{Config, Engine, Result, bail};
+use wasmtime::{bail, Config, Engine, Result};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "nautra-linux",
-    version,
+    version = "0.12.0",
     about = "Boots Linux compiled to WebAssembly, for nautra run --linux"
 )]
 struct Cli {
@@ -24,7 +23,7 @@ struct Machine {
     mem: u32,
 
     /// Guest processors (1..=16)
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=i64::from(unkernel_rs::host::MAX_VCPUS)))]
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=i64::from(crate::host::vm::MAX_VCPUS)))]
     cpus: u32,
 
     /// The system beside the disk: "alpine", "debian" or "none"
@@ -51,7 +50,7 @@ struct Machine {
     #[arg(long)]
     no_jit: bool,
 
-    /// A directory of the host: HOST_DIR:GUEST_PATH[:ro|rw|cow]
+    /// A directory of the host: HOST_DIR:GUEST_PATH[:ro|rw]
     #[arg(short = 'm', long = "mount")]
     mounts: Vec<String>,
 
@@ -204,7 +203,7 @@ enum Commands {
     },
 }
 
-fn main() -> ExitCode {
+pub(super) fn run() -> i32 {
     let ended = match Cli::parse().command {
         Commands::Fetch { machine } => fetch(&machine),
         Commands::Exec {
@@ -225,10 +224,10 @@ fn main() -> ExitCode {
         } => checkpoint(&machine, &output, user, &cmd),
     };
     match ended {
-        Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+        Ok(code) => code.clamp(0, 255),
         Err(error) => {
             eprintln!("nautra-linux: {error:#}");
-            ExitCode::from(1)
+            1
         }
     }
 }

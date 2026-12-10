@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A permit stays with its worker until the worker actually exits.
@@ -29,7 +29,7 @@ pub(crate) struct WorkerPermit(Arc<Workers>);
 
 impl Drop for WorkerPermit {
     fn drop(&mut self) {
-        self.0.0.fetch_sub(1, Ordering::Release);
+        self.0 .0.fetch_sub(1, Ordering::Release);
     }
 }
 

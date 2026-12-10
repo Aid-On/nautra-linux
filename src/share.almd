@@ -65,6 +65,9 @@ local fn session(server: Server, who: Int) -> Session = map.get(server.sessions,
   listing: none,
 }
 
+// The directory a connection has.
+fn given(server: Server, who: Int) -> Share? = session(server, who).share
+
 // Closes what a connection had open.
 fn end(mut server: Server, who: Int) -> Unit = {
   names.drop_all(server.names, who)

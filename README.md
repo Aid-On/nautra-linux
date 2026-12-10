@@ -15,16 +15,22 @@ sources as they were, and what comes after is ours. unkernel-rs is a general
 tool for running such guests and is developed on its own: for anything but
 Nautra, use that.
 
-Nautra needs about half of it. The plan, in order:
+It is becoming a program in [Almide](https://github.com/almide/almide), a
+part at a time. Done are the command's entry (`src/main.almd`) and shared
+directories (`src/share.almd`). Next are the disk and the pipe to the guest,
+and last the kernel's host. What is not moved yet is in `native/`.
 
-1. Take out what Nautra does itself or does not use: networking, TLS
-   inspection, monitoring, pulling images. The switch, MCP and most of the
-   commands are gone.
-2. Mend what stands in Nautra's way. Both are done: a shared directory no
-   longer stops after 512 names, and a run can go on from a checkpoint.
-3. Move it to [Almide](https://github.com/almide/almide), a part at a time:
-   shared directories, the disk, the pipe to the guest, and last the kernel's
-   host.
+## Building
+
+```
+bash scripts/install-almide.sh
+.tools/almide/almide build src/main.almd --release -o target/nautra-linux
+target/nautra-linux fetch
+NAUTRA_LINUX=$PWD/target/nautra-linux cargo test --release
+```
+
+Cargo builds no program here. It tests `native/` by itself, and the program
+Almide built.
 
 ## Checkpoints
 
@@ -51,7 +57,7 @@ or the disk.
 It is [unkernel](https://github.com/pithings/unkernel), Linux compiled to
 WebAssembly, under GPL-2.0-only. It is not in this repository or in its
 releases: it is fetched from where it is published and checked against a
-SHA-256 written in `src/cache.rs`.
+SHA-256 written in `native/host/cache.rs`.
 
 ## License
 

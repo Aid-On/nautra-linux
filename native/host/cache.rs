@@ -1,7 +1,7 @@
 //! Artifact resolution, pinned HTTPS download with SHA-256 verification, native `kwpatch`
 //! unpacking, and on-disk AOT compilation caching.
 
-use crate::kwpatch::BundleParts;
+use crate::host::kwpatch::BundleParts;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -9,8 +9,9 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use wasmtime::error::Context;
-use wasmtime::{Engine, Module, Result, bail, format_err};
+use wasmtime::{bail, format_err, Engine, Module, Result};
 
+#[path = "cache/native.rs"]
 mod native;
 
 /// Pinned upstream `unkernel` release verified with this host ABI.
@@ -164,46 +165,46 @@ pub struct ResolvedArtifacts {
 
 /// Default cache root (`$UNKERNEL_RS_CACHE_DIR` -> `$XDG_CACHE_HOME/unkernel-rs` -> `~/.cache/unkernel-rs` -> `%LOCALAPPDATA%\unkernel-rs\cache`).
 pub fn default_cache_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("UNKERNEL_RS_CACHE_DIR")
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir);
+    if let Ok(dir) = std::env::var("UNKERNEL_RS_CACHE_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
     }
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && Path::new(&xdg).is_absolute()
-    {
-        return PathBuf::from(xdg).join("unkernel-rs");
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if Path::new(&xdg).is_absolute() {
+            return PathBuf::from(xdg).join("unkernel-rs");
+        }
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        return PathBuf::from(home).join(".cache").join("unkernel-rs");
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".cache").join("unkernel-rs");
+        }
     }
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
-        && !local_app_data.is_empty()
-    {
-        return PathBuf::from(local_app_data)
-            .join("unkernel-rs")
-            .join("cache");
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        if !local_app_data.is_empty() {
+            return PathBuf::from(local_app_data)
+                .join("unkernel-rs")
+                .join("cache");
+        }
     }
-    if let Ok(profile) = std::env::var("USERPROFILE")
-        && !profile.is_empty()
-    {
-        return PathBuf::from(profile).join(".cache").join("unkernel-rs");
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.is_empty() {
+            return PathBuf::from(profile).join(".cache").join("unkernel-rs");
+        }
     }
     std::env::temp_dir().join("unkernel-rs-cache")
 }
 
 fn upstream_unkernel_cache_root() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("UNKERNEL_CACHE_DIR")
-        && !dir.is_empty()
-    {
-        return Some(PathBuf::from(dir));
+    if let Ok(dir) = std::env::var("UNKERNEL_CACHE_DIR") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir));
+        }
     }
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && Path::new(&xdg).is_absolute()
-    {
-        return Some(PathBuf::from(xdg).join("unkernel"));
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if Path::new(&xdg).is_absolute() {
+            return Some(PathBuf::from(xdg).join("unkernel"));
+        }
     }
     std::env::var("HOME")
         .ok()
@@ -339,10 +340,10 @@ fn download_to_file(
                     out.write_all(&buf[..n])?;
                     hasher.update(&buf[..n]);
                 }
-                if let Some(expected) = expected_size
-                    && size != expected
-                {
-                    bail!("{url}: downloaded {size} bytes, expected {expected}");
+                if let Some(expected) = expected_size {
+                    if size != expected {
+                        bail!("{url}: downloaded {size} bytes, expected {expected}");
+                    }
                 }
                 out.flush()?;
 
@@ -398,12 +399,12 @@ fn resolve_bundle(
         }
         return Ok((p.to_path_buf(), None));
     }
-    if let Ok(env_path) = std::env::var("UNKERNEL_BUNDLE_PATH")
-        && !env_path.is_empty()
-    {
-        let p = PathBuf::from(env_path);
-        if p.exists() {
-            return Ok((p, None));
+    if let Ok(env_path) = std::env::var("UNKERNEL_BUNDLE_PATH") {
+        if !env_path.is_empty() {
+            let p = PathBuf::from(env_path);
+            if p.exists() {
+                return Ok((p, None));
+            }
         }
     }
 
@@ -646,7 +647,7 @@ pub fn prepare_artifacts_for_cpus(
     cpus: u32,
 ) -> Result<ResolvedArtifacts> {
     validate_version(version)?;
-    if !(1..=crate::host::MAX_VCPUS).contains(&cpus) {
+    if !(1..=crate::host::vm::MAX_VCPUS).contains(&cpus) {
         bail!("unsupported vCPU count {cpus}");
     }
     let ver_dir = cache_root.join(format!("v{version}"));
@@ -688,8 +689,8 @@ pub fn prepare_artifacts_for_cpus(
     ));
     let parts = BundleParts::parse(&bundle_bytes)?;
     let (module, from_cwasm_cache) = load_or_compile(engine, &cwasm_path, cache_mode, || {
-        let wasm = crate::kwpatch::ensure_mutable_globals_exported(&parts.smp_kernel()?)?;
-        let wasm = crate::kernel_wait::interruptible_kernel(&wasm)?;
+        let wasm = crate::host::kwpatch::ensure_mutable_globals_exported(&parts.smp_kernel()?)?;
+        let wasm = crate::host::kernel_wait::interruptible_kernel(&wasm)?;
         Module::new(engine, wasm)
     })?;
     if smp && module.get_export("kw_secondary_entry").is_none() {
@@ -735,10 +736,10 @@ fn load_or_compile(
     let Some(key) = native::key_for(cache_path) else {
         return Ok((compile()?, false));
     };
-    if mode == KernelCacheMode::Reuse
-        && let Some(module) = native::load(engine, cache_path, &key)
-    {
-        return Ok((module, true));
+    if mode == KernelCacheMode::Reuse {
+        if let Some(module) = native::load(engine, cache_path, &key) {
+            return Ok((module, true));
+        }
     }
     let module = compile()?;
     if let Ok(serialized) = module.serialize() {
@@ -760,7 +761,7 @@ mod tests {
         let image = open_distro_disk(&path, Some(&digest))?;
         fs::write(&path, b"modified")?;
         let mut data = [0; 8];
-        crate::disk::file_read_exact_at(&image, &mut data, 0)?;
+        crate::host::disk::file_read_exact_at(&image, &mut data, 0)?;
         assert_eq!(&data, b"original");
         assert!(open_distro_disk(&path, Some(&digest)).is_err());
         Ok(())
