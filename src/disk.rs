@@ -538,6 +538,7 @@ impl std::fmt::Debug for DiskSnapshot {
 }
 
 impl DiskSnapshot {
+    #[cfg(test)]
     pub(crate) fn with_runtime_backing(&self, backing: Option<&Path>) -> Result<Self> {
         if self.base_file.is_none() && backing.is_none() {
             bail!("snapshot without an embedded disk image needs a configured data disk");

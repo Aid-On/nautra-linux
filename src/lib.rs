@@ -1,6 +1,4 @@
-//! Native Rust + `wasmtime` host library for [`pithings/unkernel`](https://github.com/pithings/unkernel)
-//! — boot an unmodified Linux 7.x Wasm kernel and `aarch64` Alpine/Debian rootfs with zero
-//! Node.js, zero V8, zero JSPI, and zero `/dev/kvm`.
+//! Boots Linux compiled to WebAssembly, for Nautra.
 
 pub mod cache;
 pub mod disk;
@@ -12,11 +10,8 @@ pub mod kwpatch;
 pub mod kwtty;
 mod limits;
 pub mod monitor;
-pub mod net;
-pub mod oci;
 pub mod sandbox;
 mod snapshot;
-pub mod tls_inspect;
 pub mod vmi;
 pub mod vsock;
 
@@ -26,7 +21,7 @@ pub use cache::{
 };
 pub use disk::DiskSnapshot;
 pub use fs9p::{WorkspaceDiff, WorkspaceSnapshot};
-pub use host::{BootTimings, MountSpec, RamSnapshot, Vm, VmConfig, VmPool, VmSnapshot};
+pub use host::{BootTimings, MountSpec, RamSnapshot, Vm, VmConfig};
 pub use jit::JitStats;
 pub use kwtty::{ExecOptions, ExecResult};
 pub use monitor::{
@@ -34,8 +29,6 @@ pub use monitor::{
     Monitor, MonitorConfig, PauseController, is_sensitive_path, open_audit_file,
     terminal_approval_callback,
 };
-pub use net::{NetConfig, NetDevice, PortForward};
 pub use sandbox::{SandboxPathGrant, SandboxStatus, peak_rss_mib};
-pub use tls_inspect::{MitmCa, VmiTlsContext};
 pub use vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
 pub use vsock::{VsockListener, VsockStream};

@@ -24,8 +24,9 @@ use wasmtime::{Result, bail, format_err};
 
 mod cow_file;
 mod fids;
-use crate::oci::metadata::{ImageMetadata, LINK_MODE};
+mod metadata;
 use cow_file::{CowFile, WORKSPACE_BLOCK_LIMIT, WORKSPACE_DATA_LIMIT};
+use metadata::{ImageMetadata, LINK_MODE};
 
 pub const P9_VSOCK_PORT: u32 = 564;
 const P9_VERSION: &str = "9P2000.L";
@@ -137,24 +138,6 @@ pub struct WorkspaceSnapshot {
 }
 
 impl WorkspaceSnapshot {
-    pub(crate) fn bind_local_root(&mut self) -> io::Result<()> {
-        if self.host_root.as_os_str().is_empty() {
-            self.root = None;
-        } else {
-            let dir = Dir::open_ambient_dir(&self.host_root, cap_tempfile::ambient_authority())?;
-            #[cfg(not(windows))]
-            {
-                self.root = Some(Arc::new(dir));
-            }
-            #[cfg(windows)]
-            {
-                drop(dir);
-                self.root = None;
-            }
-        }
-        Ok(())
-    }
-
     pub fn diff(&self) -> WorkspaceDiff {
         if let Some(root) = &self.root {
             return self.layer.diff(Some(root), &self.guest_path);
@@ -381,69 +364,6 @@ fn deserialize_cow_entries<'de, D: serde::Deserializer<'de>>(
 const ARCHIVE_WORKSPACE_BLOCK_LIMIT: usize = 2 * WORKSPACE_BLOCK_LIMIT;
 const MAX_WORKSPACES: usize = 64;
 const ARCHIVE_WORKSPACE_METADATA_LIMIT: usize = 4 * MAX_ENTRIES;
-
-pub(crate) fn serialize_workspace_snapshots<S: serde::Serializer>(
-    workspaces: &[WorkspaceSnapshot],
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    let blocks: usize = workspaces
-        .iter()
-        .map(|workspace| workspace.layer.block_count())
-        .sum();
-    let metadata: usize = workspaces
-        .iter()
-        .map(|w| w.layer.entries.len() + w.layer.opaque_dirs.len())
-        .sum();
-    if workspaces.len() > MAX_WORKSPACES
-        || metadata > ARCHIVE_WORKSPACE_METADATA_LIMIT
-        || blocks > ARCHIVE_WORKSPACE_BLOCK_LIMIT
-    {
-        return Err(serde::ser::Error::custom(
-            "snapshot workspaces exceed their archive budget",
-        ));
-    }
-    workspaces.serialize(serializer)
-}
-
-pub(crate) fn deserialize_workspace_snapshots<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Vec<WorkspaceSnapshot>, D::Error> {
-    struct WorkspacesVisitor;
-
-    impl<'de> Visitor<'de> for WorkspacesVisitor {
-        type Value = Vec<WorkspaceSnapshot>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("workspace snapshots")
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(
-            self,
-            mut seq: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            let mut workspaces = Vec::new();
-            let mut remaining = ARCHIVE_WORKSPACE_BLOCK_LIMIT;
-            let mut metadata_left = ARCHIVE_WORKSPACE_METADATA_LIMIT;
-            while let Some(workspace) = seq.next_element::<WorkspaceSnapshot>()? {
-                remaining = remaining
-                    .checked_sub(workspace.layer.block_count())
-                    .ok_or_else(|| {
-                        A::Error::custom("snapshot workspaces exceed their archive budget")
-                    })?;
-                if workspaces.len() >= MAX_WORKSPACES {
-                    return Err(A::Error::custom("too many workspaces"));
-                }
-                metadata_left = metadata_left
-                    .checked_sub(workspace.layer.entries.len() + workspace.layer.opaque_dirs.len())
-                    .ok_or_else(|| A::Error::custom("workspace metadata exceeds archive limit"))?;
-                workspaces.push(workspace);
-            }
-            Ok(workspaces)
-        }
-    }
-
-    deserializer.deserialize_seq(WorkspacesVisitor)
-}
 
 struct CowStat {
     qtype: u8,

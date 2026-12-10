@@ -1,6 +1,8 @@
 //! Linux inode modes for OCI trees on hosts without Unix filesystem metadata.
 //! A guest symlink is a regular backing file containing its verbatim target.
 
+#![allow(dead_code)]
+
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
