@@ -1,0 +1,10 @@
+nautra-linux
+Copyright 2026 Aid-On
+
+Made from unkernel-rs 0.11.3 (https://github.com/NJannasch/unkernel-rs,
+commit 3ddd527f687739c8170e5ec096730550f3907ba7).
+Copyright 2026 Nils Jannasch, and its contributors, Matias Hiltunen among them.
+
+unkernel-rs is licensed under MIT or Apache-2.0, at your option, and so is
+this. LICENSE-MIT is its own file, unchanged. The files taken from it have
+been changed since; the first commit here holds them as they were.
