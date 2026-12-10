@@ -1,7 +1,4 @@
 use nautra_linux::host::{ExecOptions, Vm, VmConfig};
-use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
