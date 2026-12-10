@@ -142,13 +142,13 @@ mod tests {
         }
         assert_eq!(sorted(fids.under(Path::new("a"))), [1, 2, 3, 8]);
         assert_eq!(sorted(fids.under(Path::new("a/b"))), [2, 3, 8]);
-        assert_eq!(fids.under(Path::new("c")), []);
+        assert!(fids.under(Path::new("c")).is_empty());
         fids.move_to(2, "b/new".into());
         assert_eq!(sorted(fids.under(Path::new("a/b"))), [3, 8]);
         assert_eq!(sorted(fids.under(Path::new("b"))), [2, 7]);
         fids.remove(&3);
         fids.insert(8, at("ab/x"));
-        assert_eq!(fids.under(Path::new("a/b")), []);
+        assert!(fids.under(Path::new("a/b")).is_empty());
         assert_eq!(sorted(fids.under(Path::new("ab"))), [6, 8]);
     }
 
