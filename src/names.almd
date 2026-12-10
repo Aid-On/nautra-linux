@@ -2,49 +2,67 @@
 // until it needs the memory back. Those are as many as a source tree has
 // files, so the bound is on the memory they take here, for one connection.
 //
+// `who` is the connection. All of them are in one table: a table inside
+// another would be copied whole for every change.
+//
 // A name that was moved goes on at its new path. One that was removed keeps
 // what it had open, as Linux programs expect, and has no path any more.
 import self.files
 
 type Name = { path: String, is_directory: Bool, file: Int?, can_read: Bool, can_write: Bool, gone: Bool }
 
-type Names = { held: Map[Int, Name], at: Map[String, List[Int]], size: Int }
+type Names = { held: Map[Int, Name], at: Map[String, List[Int]], sizes: Map[Int, Int] }
 
 let MOST_BYTES = 67108864
 
 // What a name takes besides its path, which is held twice.
 let OVERHEAD = 320
 
-fn new() -> Names = { held: [:], at: [:], size: 0 }
+fn new() -> Names = { held: [:], at: [:], sizes: [:] }
+
+// A number has 32 bits.
+local fn key(who: Int, number: Int) -> Int = who * 4294967296 + number
+
+local fn belongs(key: Int, who: Int) -> Bool = key / 4294967296 == who
+
+local fn place(who: Int, path: String) -> String = "${who}/${path}"
+
+fn size(names: Names, who: Int) -> Int = map.get(names.sizes, who) ?? 0
+
+local fn grow(mut names: Names, who: Int, by: Int) -> Unit = {
+  names.sizes[who] = size(names, who) + by
+}
 
 fn cost(path: String) -> Int = OVERHEAD + 2 * string.len(path)
 
-fn get(names: Names, number: Int) -> Name? = map.get(names.held, number)
+fn get(names: Names, who: Int, number: Int) -> Name? = map.get(names.held, key(who, number))
 
-fn has_room(names: Names, path: String) -> Bool = names.size + cost(path) <= MOST_BYTES
+fn has_room(names: Names, who: Int, path: String) -> Bool = size(names, who) + cost(path) <= MOST_BYTES
 
-local fn write_down(mut names: Names, number: Int, path: String) -> Unit = {
-  names.at[path] = (map.get(names.at, path) ?? []) + [number]
-  names.size = names.size + cost(path)
+local fn write_down(mut names: Names, who: Int, number: Int, path: String) -> Unit = {
+  let at = place(who, path)
+  names.at[at] = (map.get(names.at, at) ?? []) + [number]
+  grow(names, who, cost(path))
 }
 
-local fn cross_out(mut names: Names, number: Int, path: String) -> Unit = {
-  let left = (map.get(names.at, path) ?? []) |> list.filter((other) => other != number)
+local fn cross_out(mut names: Names, who: Int, number: Int, path: String) -> Unit = {
+  let at = place(who, path)
+  let left = (map.get(names.at, at) ?? []) |> list.filter((other) => other != number)
   if list.is_empty(left) then {
-    names.at = map.remove(names.at, path)
+    names.at = map.remove(names.at, at)
   } else {
-    names.at[path] = left
+    names.at[at] = left
   }
-  names.size = names.size - cost(path)
+  grow(names, who, 0 - cost(path))
 }
 
-fn drop(mut names: Names, number: Int) -> Name? = {
-  let name = map.get(names.held, number)!
-  names.held = map.remove(names.held, number)
+fn drop(mut names: Names, who: Int, number: Int) -> Name? = {
+  let name = get(names, who, number)!
+  names.held = map.remove(names.held, key(who, number))
   if name.gone then {
-    names.size = names.size - cost("")
+    grow(names, who, 0 - cost(""))
   } else {
-    cross_out(names, number, name.path)
+    cross_out(names, who, number, name.path)
   }
   match name.file {
     some(file) => {
@@ -55,27 +73,24 @@ fn drop(mut names: Names, number: Int) -> Name? = {
   some(name)
 }
 
-fn hold(mut names: Names, number: Int, name: Name) -> Unit = {
-  let _ = drop(names, number)
-  names.held[number] = name
-  write_down(names, number, name.path)
+fn hold(mut names: Names, who: Int, number: Int, name: Name) -> Unit = {
+  let _ = drop(names, who, number)
+  names.held[key(who, number)] = name
+  write_down(names, who, number, name.path)
 }
 
 // Changes what is open under a name, and not its path.
-fn change(mut names: Names, number: Int, name: Name) -> Unit = {
-  names.held[number] = name
+fn change(mut names: Names, who: Int, number: Int, name: Name) -> Unit = {
+  names.held[key(who, number)] = name
 }
 
-fn drop_all(mut names: Names) -> Unit = {
-  for name in map.values(names.held) {
-    match name.file {
-      some(file) => {
-        let _ = files.close(file)
-      },
-      none => (),
-    }
+fn drop_all(mut names: Names, who: Int) -> Unit = {
+  for key in map.keys(names.held) {
+    if belongs(key, who) then {
+      let _ = drop(names, who, key % 4294967296)
+    } else ()
   }
-  names = new()
+  names.sizes = map.remove(names.sizes, who)
 }
 
 fn is_under(path: String, above: String) -> Bool = path == above or above == "" or string.starts_with(
@@ -84,31 +99,32 @@ fn is_under(path: String, above: String) -> Bool = path == above or above == "" 
 )
 
 // A file has nothing under it, so only a directory needs all names read.
-local fn under(names: Names, path: String, is_directory: Bool) -> List[Int] = if is_directory then {
-  map.to_list(names.held) |> list.filter(((_, name)) => not name.gone and is_under(name.path, path)) |> list.map(((number, _)) => number)
-} else map.get(names.at, path) ?? []
+local fn under(names: Names, who: Int, path: String, is_directory: Bool) -> List[Int] =
+  if is_directory then {
+    map.to_list(names.held) |> list.filter(((key, name)) => belongs(key, who) and not name.gone and is_under(name.path, path)) |> list.map(((key, _)) => key % 4294967296)
+  } else map.get(names.at, place(who, path)) ?? []
 
-fn removed(mut names: Names, path: String, is_directory: Bool) -> Unit = {
-  for number in under(names, path, is_directory) {
-    match map.get(names.held, number) {
+fn removed(mut names: Names, who: Int, path: String, is_directory: Bool) -> Unit = {
+  for number in under(names, who, path, is_directory) {
+    match get(names, who, number) {
       some(name) => {
-        cross_out(names, number, name.path)
-        names.size = names.size + cost("")
-        names.held[number] = { ...name, path: "", gone: true }
+        cross_out(names, who, number, name.path)
+        grow(names, who, cost(""))
+        change(names, who, number, { ...name, path: "", gone: true })
       },
       none => (),
     }
   }
 }
 
-fn moved(mut names: Names, from: String, to: String, is_directory: Bool) -> Unit = {
-  for number in under(names, from, is_directory) {
-    match map.get(names.held, number) {
+fn moved(mut names: Names, who: Int, from: String, to: String, is_directory: Bool) -> Unit = {
+  for number in under(names, who, from, is_directory) {
+    match get(names, who, number) {
       some(name) => {
         let path = to + string.drop(name.path, string.len(from))
-        cross_out(names, number, name.path)
-        names.held[number] = { ...name, path: path }
-        write_down(names, number, path)
+        cross_out(names, who, number, name.path)
+        change(names, who, number, { ...name, path: path })
+        write_down(names, who, number, path)
       },
       none => (),
     }
