@@ -5,7 +5,7 @@
 use crate::cache::{
     DEFAULT_UNKERNEL_VERSION, KernelCacheMode, default_cache_dir, prepare_artifacts_for_cpus,
 };
-use crate::disk::{BlockDevice, DiskSnapshot, create_disk_from_kwsparse};
+use crate::disk::{BlockDevice, DiskOverlay, DiskOverlayIndex, create_disk_from_kwsparse};
 use crate::fs9p::{P9_VSOCK_PORT, P9Server, WorkspaceDiff, WorkspaceSnapshot};
 use crate::jit::{JitStats, SharedJitState, TaskJitState};
 use crate::kwtty::{
@@ -177,8 +177,6 @@ pub struct VmConfig {
     pub data_disk_ro: bool,
     /// Keep writes to `data_disk` in an in-memory 4 KiB COW overlay (never mutates host file).
     pub data_disk_snapshot: bool,
-    /// Optional pre-populated [`DiskSnapshot`] used to branch a VM from an existing ext4 COW state.
-    pub data_disk_snapshot_state: Option<DiskSnapshot>,
     /// Optional pre-populated [`WorkspaceSnapshot`] overlays seeded onto matching `:cow` mounts.
     pub workspace_snapshots: Vec<WorkspaceSnapshot>,
     /// Host-side audit telemetry, interactive approval gates, and freeze-on-ask policy.
@@ -213,7 +211,6 @@ impl Default for VmConfig {
             data_disk: None,
             data_disk_ro: false,
             data_disk_snapshot: false,
-            data_disk_snapshot_state: None,
             workspace_snapshots: Vec::new(),
             monitor: MonitorConfig::default(),
             vm_timeout: None,
@@ -250,12 +247,9 @@ struct PortableRamHeader {
     memory_bytes: usize,
     monotonic_ns: u64,
     vsock_init: Option<(u32, u32)>,
-    #[serde(skip_deserializing)]
     distro: Option<String>,
-    #[serde(skip_deserializing)]
-    distro_file: Option<PathBuf>,
-    #[serde(skip_deserializing)]
-    bundle_file: Option<PathBuf>,
+    #[serde(default)]
+    disk: Option<DiskOverlayIndex>,
     #[serde(default)]
     vmi_offsets: Option<TaskStructOffsets>,
     run_meta: Vec<(u64, usize)>,
@@ -300,6 +294,8 @@ pub struct RamSnapshot {
     pub monotonic_ns: u64,
     pub vsock_init: Option<(u32, u32)>,
     pub pages: Vec<(u64, Vec<u8>)>,
+    /// What the guest wrote over its data disk, as it was at the same moment as the memory.
+    disk: Option<DiskOverlay>,
 }
 
 impl std::fmt::Debug for RamSnapshot {
@@ -330,11 +326,11 @@ impl RamSnapshot {
         use flate2::write::GzEncoder;
 
         let path = path.as_ref();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
         let header = PortableRamHeader {
             no_disk_cache: self.base_config.no_disk_cache,
             cpus: self.base_config.cpus,
@@ -343,8 +339,7 @@ impl RamSnapshot {
             monotonic_ns: self.monotonic_ns,
             vsock_init: self.vsock_init,
             distro: self.base_config.distro.clone(),
-            distro_file: self.base_config.distro_file.clone(),
-            bundle_file: self.base_config.bundle_file.clone(),
+            disk: self.disk.as_ref().map(DiskOverlay::index),
             vmi_offsets: self.vmi_offsets,
             run_meta: self.pages.iter().map(|(off, b)| (*off, b.len())).collect(),
         };
@@ -353,7 +348,8 @@ impl RamSnapshot {
         if header_bytes.len() > MAX_RAM_HEADER_BYTES {
             bail!("RAM snapshot header exceeds format limit");
         }
-        let f = std::fs::File::create(path)
+        // Only its owner may read it: it is all the guest had in memory.
+        let f = tempfile::NamedTempFile::new_in(parent)
             .with_context(|| format!("create RAM snapshot file {}", path.display()))?;
         let mut gz = GzEncoder::new(std::io::BufWriter::new(f), Compression::fast());
         gz.write_all(if self.base_config.cpus > 1 {
@@ -366,7 +362,14 @@ impl RamSnapshot {
         for (_, data) in &self.pages {
             gz.write_all(data)?;
         }
-        gz.finish()?.flush()?;
+        if let (Some(disk), Some(index)) = (&self.disk, &header.disk) {
+            disk.write_blocks(index, &mut gz)?;
+        }
+        gz.finish()?
+            .into_inner()
+            .map_err(|error| error.into_error())?
+            .persist(path)
+            .with_context(|| format!("write RAM snapshot file {}", path.display()))?;
         Ok(())
     }
 
@@ -423,7 +426,18 @@ impl RamSnapshot {
         if header.kernel_version != local.unkernel_version {
             bail!("RAM checkpoint requires a matching locally selected kernel version");
         }
+        if header.distro != local.distro {
+            bail!("RAM checkpoint requires the distro it was taken with");
+        }
+        if header.disk.is_some() != local.data_disk.is_some() {
+            bail!(
+                "RAM checkpoint requires the data disk it was taken with, or none if it had none"
+            );
+        }
         header.validate_pages()?;
+        if let Some(disk) = &header.disk {
+            disk.validate()?;
+        }
         if header.cpus > local.cpus || header.memory_bytes >> 20 > local.memory_mib as usize {
             bail!("RAM checkpoint exceeds the configured CPU or memory limit");
         }
@@ -435,6 +449,10 @@ impl RamSnapshot {
             }
             pages.push((off, buf));
         }
+        let disk = header
+            .disk
+            .map(|index| index.read_blocks(&mut gz))
+            .transpose()?;
         if gz.read(&mut [0u8; 1])? != 0 || gz.into_inner().read(&mut [0u8; 1])? != 0 {
             bail!("unexpected data after RAM snapshot page runs");
         }
@@ -452,6 +470,7 @@ impl RamSnapshot {
             monotonic_ns: header.monotonic_ns,
             vsock_init: header.vsock_init,
             pages,
+            disk,
         })
     }
 }
@@ -571,6 +590,7 @@ struct CapturedRam {
     memory_bytes: usize,
     monotonic_ns: u64,
     pages: Vec<(u64, Vec<u8>)>,
+    disk: Option<DiskOverlay>,
 }
 
 struct SpawnJob {
@@ -1174,6 +1194,16 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 return 0;
             }
 
+            // No processor of the guest runs now, so the disk is as its memory has it.
+            let disk = vm.disks.iter().find(|disk| disk.data);
+            let disk = match disk.map(BlockDevice::overlay).transpose() {
+                Ok(disk) => disk,
+                Err(error) => {
+                    let _ = tx.send(Err(error));
+                    return 0;
+                }
+            };
+
             const PAGE_SIZE: usize = 4096;
             let total_pages = vm.memory_bytes / PAGE_SIZE;
             let bits = (free_bits.max(0) as usize).min(total_pages);
@@ -1217,6 +1247,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 memory_bytes: vm.memory_bytes,
                 monotonic_ns: vm.monotonic_ns(),
                 pages,
+                disk,
             }));
             0
         },
@@ -2403,7 +2434,6 @@ impl Vm {
 
         // Keep the effective runtime policy and clear transient snapshot payloads.
         let mut boot_config = cfg.clone();
-        boot_config.data_disk_snapshot_state = None;
         boot_config.workspace_snapshots.clear();
 
         let engine = shared_engine()?;
@@ -2412,16 +2442,10 @@ impl Vm {
         let (artifacts, module_load_ms) = load_cached_artifacts(&engine, &cfg, &cache_root)?;
 
         let mut disks = Vec::new();
-        if let Some((path, file)) = &artifacts.distro_disk {
-            disks.push(BlockDevice::from_readonly_file(path, file.clone())?);
+        if let Some((_, file)) = &artifacts.distro_disk {
+            disks.push(BlockDevice::from_readonly_file(file.clone())?);
         }
-        if let Some(disk_snap) = &cfg.data_disk_snapshot_state {
-            let mut disk = BlockDevice::from_snapshot(disk_snap)?;
-            disk.read_only = cfg.data_disk_ro;
-            disks.push(disk);
-            boot_config.data_disk = Some(disk_snap.base_path.clone());
-            boot_config.data_disk_snapshot = true;
-        } else if let Some(data_path) = &cfg.data_disk {
+        if let Some(data_path) = &cfg.data_disk {
             if !data_path.exists() {
                 if cfg.data_disk_ro {
                     bail!(
@@ -2429,13 +2453,20 @@ impl Vm {
                         data_path.display()
                     );
                 }
+                if ram_restore.is_some() {
+                    bail!(
+                        "the checkpoint's data disk does not exist: {}",
+                        data_path.display()
+                    );
+                }
                 create_disk_from_kwsparse(data_path, &artifacts.datadisk_template)?;
             }
-            disks.push(BlockDevice::open_data_disk(
-                data_path,
-                cfg.data_disk_ro,
-                cfg.data_disk_snapshot,
-            )?);
+            let disk =
+                BlockDevice::open_data_disk(data_path, cfg.data_disk_ro, cfg.data_disk_snapshot)?;
+            if let Some(overlay) = ram_restore.and_then(|snap| snap.disk.as_ref()) {
+                disk.put_back(overlay)?;
+            }
+            disks.push(disk);
         }
 
         // Ensure mounted host directories exist before Landlock locks down filesystem opens
@@ -2894,6 +2925,12 @@ impl Vm {
         if self.state.exited.load(Ordering::SeqCst) {
             bail!("cannot take RAM snapshot: VM has already exited");
         }
+        if !self.boot_config.mounts.is_empty() {
+            bail!("cannot take RAM snapshot: the guest has a directory of the host");
+        }
+        if let Some(disk) = self.state.disks.iter().find(|disk| disk.data) {
+            disk.overlay()?;
+        }
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut last_err = format_err!("timed out waiting for kernel wasm_snapshot_point");
         while Instant::now() < deadline {
@@ -2923,6 +2960,7 @@ impl Vm {
                         monotonic_ns: captured.monotonic_ns,
                         vsock_init: self.vsock.driver_params(),
                         pages: captured.pages,
+                        disk: captured.disk,
                     });
                 }
                 Ok(Err(e)) => {
@@ -3181,6 +3219,7 @@ mod tests {
             monotonic_ns: 0,
             vsock_init: None,
             pages: vec![(0, vec![7; PAGE_BYTES])],
+            disk: None,
         };
         snap.save(&path)?;
         assert_eq!(RamSnapshot::load(&path)?.pages, snap.pages);
@@ -3293,6 +3332,7 @@ mod tests {
             monotonic_ns: 0,
             vsock_init: None,
             pages: vec![(0, vec![1; PAGE_BYTES])],
+            disk: None,
         };
         snap.save(&path)?;
 

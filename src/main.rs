@@ -1,9 +1,9 @@
 use clap::{Args, Parser, Subcommand};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use unkernel_rs::cache::{KernelCacheMode, default_cache_dir, prepare_artifacts_for_cpus};
-use unkernel_rs::{ExecOptions, MountSpec, Vm, VmConfig};
+use unkernel_rs::{ExecOptions, MountSpec, RamSnapshot, Vm, VmConfig};
 use wasmtime::{Config, Engine, Result, bail};
 
 #[derive(Parser, Debug)]
@@ -96,6 +96,23 @@ impl Machine {
         })
     }
 
+    /// Boots, or goes on from a checkpoint.
+    fn start(&self, from: Option<&Path>) -> Result<Vm> {
+        let config = self.config()?;
+        let Some(from) = from else {
+            return Vm::boot(config);
+        };
+        self.must_have_the_pinned_kernel()?;
+        RamSnapshot::load_with_config(from, &config)?.restore(None)
+    }
+
+    fn must_have_the_pinned_kernel(&self) -> Result<()> {
+        if self.bundle.is_some() {
+            bail!("a checkpoint is of the kernel this program names, and --bundle gives another");
+        }
+        Ok(())
+    }
+
     fn distro_name(&self) -> Option<&str> {
         (self.distro != "none").then_some(self.distro.as_str())
     }
@@ -136,6 +153,14 @@ impl Program {
     }
 }
 
+#[derive(Args, Debug, Clone)]
+struct Start {
+    /// Go on from what `checkpoint` wrote, and do not boot. --mem and --cpus bound what it may
+    /// take, and --disk and --distro are as they were for `checkpoint`
+    #[arg(long = "from")]
+    path: Option<PathBuf>,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Fetch and check the kernel, and compile it
@@ -148,6 +173,8 @@ enum Commands {
         #[command(flatten)]
         machine: Machine,
         #[command(flatten)]
+        from: Start,
+        #[command(flatten)]
         program: Program,
     },
     /// Run a program with its standard input and output joined to this process's
@@ -156,15 +183,46 @@ enum Commands {
         #[command(flatten)]
         machine: Machine,
         #[command(flatten)]
+        from: Start,
+        #[command(flatten)]
         program: Program,
+    },
+    /// Boot, run a program to its end, and write the guest to a file as it then is, with what
+    /// the program left running
+    Checkpoint {
+        #[command(flatten)]
+        machine: Machine,
+        /// The file to write; only its owner may read it
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+        /// The guest user the program runs as
+        #[arg(short = 'u', long)]
+        user: Option<String>,
+        /// The program and its arguments; none leaves the guest as it boots
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
     },
 }
 
 fn main() -> ExitCode {
     let ended = match Cli::parse().command {
         Commands::Fetch { machine } => fetch(&machine),
-        Commands::Exec { machine, program } => exec(&machine, &program),
-        Commands::Pipe { machine, program } => pipe(&machine, &program),
+        Commands::Exec {
+            machine,
+            from,
+            program,
+        } => exec(&machine, from.path.as_deref(), &program),
+        Commands::Pipe {
+            machine,
+            from,
+            program,
+        } => pipe(&machine, from.path.as_deref(), &program),
+        Commands::Checkpoint {
+            machine,
+            output,
+            user,
+            cmd,
+        } => checkpoint(&machine, &output, user, &cmd),
     };
     match ended {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
@@ -199,9 +257,9 @@ fn fetch(machine: &Machine) -> Result<i32> {
     Ok(0)
 }
 
-fn exec(machine: &Machine, program: &Program) -> Result<i32> {
+fn exec(machine: &Machine, from: Option<&Path>, program: &Program) -> Result<i32> {
     let options = program.options()?;
-    let vm = Vm::boot(machine.config()?)?;
+    let vm = machine.start(from)?;
     let ended = vm.exec(&options)?;
     vm.shutdown();
     io::stdout().lock().write_all(&ended.stdout)?;
@@ -211,10 +269,40 @@ fn exec(machine: &Machine, program: &Program) -> Result<i32> {
         .unwrap_or_else(|| ended.signal.map_or(1, |signal| 128 + signal)))
 }
 
-fn pipe(machine: &Machine, program: &Program) -> Result<i32> {
+fn pipe(machine: &Machine, from: Option<&Path>, program: &Program) -> Result<i32> {
     let options = program.options()?;
-    let vm = Vm::boot(machine.config()?)?;
+    let vm = machine.start(from)?;
     let code = vm.run_stdio_pipes(&options)?;
     vm.shutdown();
     Ok(code)
+}
+
+fn checkpoint(
+    machine: &Machine,
+    output: &Path,
+    user: Option<String>,
+    cmd: &[String],
+) -> Result<i32> {
+    machine.must_have_the_pinned_kernel()?;
+    if !machine.mounts.is_empty() {
+        bail!("a checkpoint has no directory of the host: give --mount when you go on from it");
+    }
+    if machine.disk.is_some() && !machine.disk_ro && !machine.disk_snapshot {
+        bail!("a checkpoint needs its disk unchanged: give --disk-snapshot or --disk-ro");
+    }
+    let vm = Vm::boot(machine.config()?)?;
+    if let Some((program, arguments)) = cmd.split_first() {
+        let mut options = ExecOptions::new(program, arguments);
+        options.user = user;
+        options.timeout_ms = None;
+        let ended = vm.exec(&options)?;
+        io::stderr().lock().write_all(&ended.stderr)?;
+        if ended.exit_code != Some(0) {
+            bail!("{program} did not end well, so there is no checkpoint");
+        }
+    }
+    let taken = vm.ram_snapshot()?;
+    vm.shutdown();
+    taken.save(output)?;
+    Ok(0)
 }

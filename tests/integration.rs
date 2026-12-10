@@ -977,6 +977,185 @@ fn check_ram_snapshot_roundtrip(cpus: u32) {
 }
 
 #[test]
+fn a_checkpoint_goes_on_with_its_disk_and_gives_nothing_back_to_it() {
+    let dir = TempDir::new().expect("tempdir");
+    let disk = dir.path().join("image.ext4");
+    let file = dir.path().join("ready.ukram");
+    let with_disk = |snapshot| VmConfig {
+        data_disk: Some(disk.clone()),
+        data_disk_snapshot: snapshot,
+        ..test_vm_config()
+    };
+    let root = |script: &str| {
+        let mut options = ExecOptions::shell(script);
+        options.user = Some("root".into());
+        options
+    };
+    let run = |vm: &Vm, script: &str| {
+        let ended = vm.exec(&root(script)).expect("exec");
+        assert_eq!(ended.exit_code, Some(0), "{}", ended.stderr_lossy());
+        ended.stdout_lossy().to_string()
+    };
+
+    let vm = Vm::boot(with_disk(false)).expect("boot to make the disk");
+    run(&vm, "head -c 3000000 /dev/urandom > /etc/image && sync");
+    assert!(vm.ram_snapshot().is_err(), "the disk itself is written to");
+    vm.shutdown();
+
+    let vm = Vm::boot(with_disk(true)).expect("boot for the checkpoint");
+    let digests = run(
+        &vm,
+        "head -c 2000000 /dev/urandom > /etc/synced && sync
+         head -c 2000000 /dev/urandom > /etc/unsynced
+         (while :; do sleep 1; done) > /dev/null 2>&1 &
+         echo $! > /tmp/left-running
+         cd /etc && sha256sum image synced unsynced",
+    );
+    let taken = vm.ram_snapshot().expect("checkpoint");
+    run(&vm, "echo later > /etc/synced && sync");
+    vm.shutdown();
+    taken.save(&file).expect("save");
+
+    let shared = dir.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::write(shared.join("from-host"), "hello").unwrap();
+    let mut random = Vec::new();
+    for turn in 0..2 {
+        let started = Instant::now();
+        let vm = unkernel_rs::RamSnapshot::load_with_config(
+            &file,
+            &VmConfig {
+                mounts: vec![MountSpec::parse(&format!("{}:/shared", shared.display())).unwrap()],
+                ..with_disk(true)
+            },
+        )
+        .expect("load")
+        .restore(None)
+        .expect("go on");
+        eprintln!(
+            "[checkpoint] went on in {} ms",
+            started.elapsed().as_millis()
+        );
+        assert_eq!(
+            run(
+                &vm,
+                "echo 3 > /proc/sys/vm/drop_caches; cd /etc && sha256sum image synced unsynced"
+            ),
+            digests
+        );
+        run(&vm, "kill -0 $(cat /tmp/left-running)");
+        assert_eq!(run(&vm, "cat /shared/from-host"), "hello");
+        run(
+            &vm,
+            &format!(
+                "test ! -e /etc/turn && echo {turn} > /etc/turn && sync && echo {turn} > /shared/turn"
+            ),
+        );
+        assert_eq!(
+            std::fs::read_to_string(shared.join("turn")).unwrap(),
+            format!("{turn}\n")
+        );
+        random.push(run(&vm, "head -c 32 /dev/urandom | sha256sum"));
+        assert!(vm.ram_snapshot().is_err(), "it has a directory of the host");
+        vm.shutdown();
+    }
+    assert_ne!(
+        random[0], random[1],
+        "two guests had the same random numbers"
+    );
+
+    let load = |config: &VmConfig| unkernel_rs::RamSnapshot::load_with_config(&file, config);
+    assert!(load(&test_vm_config()).is_err(), "without its disk");
+    let direct = load(&with_disk(false)).expect("load");
+    assert!(direct.restore(None).is_err(), "over the disk itself");
+
+    let vm = Vm::boot(with_disk(false)).expect("boot to change the disk");
+    run(&vm, "echo changed > /etc/image && sync");
+    vm.shutdown();
+    let other = load(&with_disk(true)).expect("load");
+    assert!(other.restore(None).is_err(), "over a disk that changed");
+}
+
+#[test]
+fn cli_goes_on_from_a_checkpoint() {
+    use std::process::Command;
+    let dir = TempDir::new().expect("tempdir");
+    let file = dir.path().join("ready");
+    let run = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nautra-linux"))
+            .args(arguments)
+            .output()
+            .expect("run nautra-linux")
+    };
+    let path = file.to_str().unwrap();
+
+    let failed = run(&["checkpoint", "--offline", "-o", path, "--", "false"]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(!file.exists());
+
+    let made = run(&[
+        "checkpoint",
+        "--offline",
+        "-o",
+        path,
+        "--",
+        "sh",
+        "-c",
+        "echo warm > /tmp/state",
+    ]);
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+    }
+    for command in ["exec", "pipe"] {
+        let went_on = run(&[
+            command,
+            "--offline",
+            "--from",
+            path,
+            "--",
+            "cat",
+            "/tmp/state",
+        ]);
+        assert!(
+            went_on.status.success(),
+            "{}",
+            String::from_utf8_lossy(&went_on.stderr)
+        );
+        assert_eq!(went_on.stdout, b"warm\n");
+    }
+    let less = run(&[
+        "exec",
+        "--offline",
+        "--mem",
+        "64",
+        "--from",
+        path,
+        "--",
+        "true",
+    ]);
+    assert_eq!(less.status.code(), Some(1));
+    let other = run(&[
+        "exec",
+        "--offline",
+        "--distro",
+        "none",
+        "--from",
+        path,
+        "--",
+        "true",
+    ]);
+    assert_eq!(other.status.code(), Some(1));
+}
+
+#[test]
 fn airgapped_kwtty_connect_guest_tcp_reaches_guest_http_without_net() {
     use std::io::Write;
     let cfg = test_vm_config();

@@ -19,7 +19,6 @@ pub use cache::{
     DEFAULT_ALPINE_SHA256, DEFAULT_BUNDLE_SHA256, DEFAULT_DEBIAN_SHA256, DEFAULT_SMP_SHA256,
     DEFAULT_UNKERNEL_VERSION, default_cache_dir,
 };
-pub use disk::DiskSnapshot;
 pub use fs9p::{WorkspaceDiff, WorkspaceSnapshot};
 pub use host::{BootTimings, MountSpec, RamSnapshot, Vm, VmConfig};
 pub use jit::JitStats;
