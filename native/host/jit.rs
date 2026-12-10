@@ -6,6 +6,7 @@
 //! `Store`s using a lock-free epoch check on task resume.
 
 use serde::Serialize;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -195,9 +196,9 @@ impl SharedJitState {
                         instantiate_jit_module(&mut store, engine, memory, table, &module)
                     });
                     if let Some(Ok(func)) = made {
-                        if !task_jit.saved_originals.contains_key(&slot) {
+                        if let Entry::Vacant(original) = task_jit.saved_originals.entry(slot) {
                             if let Some(orig) = table.get(&mut store, idx) {
-                                task_jit.saved_originals.insert(slot, orig);
+                                original.insert(orig);
                             }
                         }
                         let _ = table.set(&mut store, idx, Ref::Func(Some(func)));
@@ -284,9 +285,9 @@ impl SharedJitState {
                 let _ = func.call(&mut store, &args, &mut results);
             }
 
-            if !task_jit.saved_originals.contains_key(&slot) {
+            if let Entry::Vacant(original) = task_jit.saved_originals.entry(slot) {
                 if let Some(orig) = table.get(&mut store, idx) {
-                    task_jit.saved_originals.insert(slot, orig);
+                    original.insert(orig);
                 }
             }
             table.set(&mut store, idx, Ref::Func(Some(func)))?;

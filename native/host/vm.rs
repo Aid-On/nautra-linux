@@ -16,7 +16,7 @@ use crate::host::sandbox::{
 use crate::host::shares;
 use crate::host::vsock::VsockHost;
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::Write;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -78,10 +78,6 @@ const MAX_IOVECS: usize = 1024;
 const MAX_PACKET_BYTES: usize = 65536;
 // Includes parked Linux tasks, secondary vCPUs and the boot and timer threads.
 const MAX_HOST_WORKERS: usize = 256;
-const MAX_TCP_CONSOLE_CLIENTS: usize = 4;
-const MAX_CONSOLE_STDIN_BYTES: usize = 64 * 1024;
-const TCP_CONSOLE_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
-const TCP_CONSOLE_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const DEFAULT_RAM_LOAD_MAX_CPUS: u32 = 4;
 const DEFAULT_RAM_LOAD_MAX_MEMORY_MIB: u32 = 256;
 
@@ -93,7 +89,6 @@ fn guest_range(memory: usize, addr: u64, len: u64, limit: usize) -> Option<Range
 }
 
 // Host IRQ bits (matching unkernel core.mjs)
-const IRQ_CONSOLE_BIT: u32 = 1 << 1;
 const IRQ_VSOCK_BIT: u32 = 1 << 6;
 const IRQ_SNAPSHOT_BIT: u32 = 1 << 8;
 const IRQ_DROP_CACHES_BIT: u32 = 1 << 11;
@@ -575,7 +570,6 @@ struct VmState {
     switches: AtomicI32,
 
     // Console stdin. CPU 0 waits on the kernel's shared interrupt word.
-    wake_mu: Mutex<VecDeque<u8>>,
 
     // Open virtual initrd files (fd >= 4)
     open_files: Mutex<HashMap<u32, OpenFile>>,
@@ -811,17 +805,6 @@ impl VmState {
                 state.set_irq_bits(bits);
             }
         })
-    }
-
-    fn push_console_input(&self, bytes: &[u8]) {
-        {
-            let mut q = self.wake_mu.lock().unwrap();
-            let avail = MAX_CONSOLE_STDIN_BYTES.saturating_sub(q.len());
-            if avail > 0 {
-                q.extend(&bytes[..bytes.len().min(avail)]);
-            }
-        }
-        self.set_irq_bits(IRQ_CONSOLE_BIT);
     }
 
     fn trigger_exit(&self, code: i32) {
@@ -1757,21 +1740,8 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             };
             let mut total = 0u32;
             if fd == 0 {
-                let mut q = vm.wake_mu.lock().unwrap();
-                for range in vectors {
-                    let len = range.len();
-                    let take = len.min(q.len());
-                    if take == 0 {
-                        break;
-                    }
-                    let bytes: Vec<u8> = q.drain(..take).collect();
-                    vm.mem_write(range.start, &bytes);
-                    total += take as u32;
-                    if take < len {
-                        break;
-                    }
-                }
-                if total == 0 && n > 0 {
+                // The guest's console is not typed into.
+                if n > 0 {
                     return EAGAIN;
                 }
             } else {
@@ -1979,7 +1949,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 });
             }
 
-            let collect_ready = |stdin_len: usize| -> Vec<(u64, u16, u8, u64)> {
+            let collect_ready = || -> Vec<(u64, u16, u8, u64)> {
                 let mut evs = Vec::new();
                 for s in &subs {
                     if s.tag == EVENTTYPE_CLOCK {
@@ -1992,9 +1962,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                             evs.push((s.userdata, 0, s.tag, 0));
                         }
                     } else if s.tag == EVENTTYPE_FD_READ && s.clock_or_fd == 0 {
-                        if stdin_len > 0 {
-                            evs.push((s.userdata, 0, s.tag, stdin_len as u64));
-                        }
+                        continue;
                     } else if s.tag == EVENTTYPE_FD_WRITE
                         && (s.clock_or_fd == 1 || s.clock_or_fd == 2)
                     {
@@ -2006,7 +1974,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 evs
             };
 
-            let mut events = collect_ready(vm.wake_mu.lock().unwrap().len());
+            let mut events = collect_ready();
             if events.is_empty() && !vm.exited.load(Ordering::SeqCst) {
                 let mut min_wait_ns = u64::MAX;
                 for s in &subs {
@@ -2027,8 +1995,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 } else {
                     std::thread::sleep(wait);
                 }
-                let stdin_len = vm.wake_mu.lock().unwrap().len();
-                events = collect_ready(stdin_len);
+                events = collect_ready();
             }
 
             if vm.exited.load(Ordering::SeqCst) {
@@ -2309,8 +2276,7 @@ impl Vm {
             );
         }
 
-        // Keep the effective runtime policy and clear transient snapshot payloads.
-        let mut boot_config = cfg.clone();
+        let boot_config = cfg.clone();
 
         let engine = shared_engine()?;
 
@@ -2416,7 +2382,6 @@ impl Vm {
                 })
                 .collect(),
             switches: AtomicI32::new(0),
-            wake_mu: Mutex::new(VecDeque::new()),
             open_files: Mutex::new(HashMap::new()),
             vsock: Mutex::new(None),
             last_monotonic_ns: AtomicU64::new(ram_restore.map(|s| s.monotonic_ns).unwrap_or(0)),
@@ -2938,7 +2903,7 @@ mod tests {
     }
 
     #[test]
-    fn mem_read_aligned_bulk_and_console_stdin_cap() -> Result<()> {
+    fn mem_read_aligned_bulk() -> Result<()> {
         let engine = shared_engine()?;
         let memory = SharedMemory::new(&engine, MemoryType::shared(2, 2))?;
         let (workers, workers_done) = mpsc::channel();
@@ -2960,7 +2925,6 @@ mod tests {
             irq_addr: AtomicUsize::new(0),
             cpus: Vec::new(),
             switches: AtomicI32::new(0),
-            wake_mu: Mutex::new(VecDeque::new()),
             open_files: Mutex::new(HashMap::new()),
             vsock: Mutex::new(None),
             last_monotonic_ns: AtomicU64::new(0),
@@ -2987,12 +2951,6 @@ mod tests {
             }
         }
 
-        // Verify console stdin buffer caps at MAX_CONSOLE_STDIN_BYTES (64 KiB).
-        let big = vec![b'A'; MAX_CONSOLE_STDIN_BYTES + 4096];
-        state.push_console_input(&big);
-        assert_eq!(state.wake_mu.lock().unwrap().len(), MAX_CONSOLE_STDIN_BYTES);
-        state.push_console_input(b"extra");
-        assert_eq!(state.wake_mu.lock().unwrap().len(), MAX_CONSOLE_STDIN_BYTES);
         Ok(())
     }
 
