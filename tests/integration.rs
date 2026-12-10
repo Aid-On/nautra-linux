@@ -1,6 +1,5 @@
-use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -958,7 +957,7 @@ fn check_ram_snapshot_roundtrip(cpus: u32) {
     let loaded = unkernel_rs::RamSnapshot::load(&snap_path).expect("load .ukram");
     let t_res = std::time::Instant::now();
     let restored = loaded
-        .restore(None, None)
+        .restore(None)
         .expect("restore VM via kw_resume");
     let restore_ms = t_res.elapsed().as_millis();
     let r = restored
