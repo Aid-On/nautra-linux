@@ -6,18 +6,16 @@ rust-version = "1.95"
 authors = ["Nils Jannasch"]
 description = "Native Rust + Wasmtime host library and CLI for unkernel (Linux 7.x on WebAssembly) — zero Node, zero JSPI, zero KVM"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/NJannasch/unkernel-rs"
+repository = "https://github.com/Aid-On/nautra-linux"
 readme = "README.md"
-keywords = ["wasm", "wasmtime", "linux", "sandbox", "unkernel"]
-categories = ["virtualization", "wasm", "command-line-utilities"]
-exclude = ["bindings/"]
+publish = false
 
 [lib]
 name = "unkernel_rs"
 path = "src/lib.rs"
 
 [[bin]]
-name = "unkernel-rs"
+name = "nautra-linux"
 path = "src/main.rs"
 
 [dependencies]

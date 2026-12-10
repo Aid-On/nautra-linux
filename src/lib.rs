@@ -11,13 +11,11 @@ mod kernel_wait;
 pub mod kwpatch;
 pub mod kwtty;
 mod limits;
-pub mod mcp;
 pub mod monitor;
 pub mod net;
 pub mod oci;
 pub mod sandbox;
 mod snapshot;
-pub mod switch;
 pub mod tls_inspect;
 pub mod vmi;
 pub mod vsock;
@@ -31,7 +29,6 @@ pub use fs9p::{WorkspaceDiff, WorkspaceSnapshot};
 pub use host::{BootTimings, MountSpec, RamSnapshot, Vm, VmConfig, VmPool, VmSnapshot};
 pub use jit::JitStats;
 pub use kwtty::{ExecOptions, ExecResult};
-pub use mcp::{run_mcp_stdio, run_mcp_with_io};
 pub use monitor::{
     ApprovalCallback, ApprovalDecision, ApprovalKind, ApprovalRequest, AuditCallback, AuditEvent,
     Monitor, MonitorConfig, PauseController, is_sensitive_path, open_audit_file,
@@ -39,7 +36,6 @@ pub use monitor::{
 };
 pub use net::{NetConfig, NetDevice, PortForward};
 pub use sandbox::{SandboxPathGrant, SandboxStatus, peak_rss_mib};
-pub use switch::{MacTableEntry, SwitchAttachment, SwitchPort, SwitchPortStats, VirtualSwitch};
 pub use tls_inspect::{MitmCa, VmiTlsContext};
 pub use vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
 pub use vsock::{VsockListener, VsockStream};

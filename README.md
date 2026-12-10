@@ -18,9 +18,10 @@ Nautra, use that.
 Nautra needs about half of it. The plan, in order:
 
 1. Take out what Nautra does itself or does not use: networking, TLS
-   inspection, monitoring, the switch, MCP, pulling images.
-2. Mend what stands in Nautra's way: a shared directory stops after 512
-   names, and a run cannot start from a memory snapshot.
+   inspection, monitoring, pulling images. The switch, MCP and most of the
+   commands are gone.
+2. Mend what stands in Nautra's way: a run cannot start from a memory
+   snapshot. A shared directory no longer stops after 512 names.
 3. Move it to [Almide](https://github.com/almide/almide), a part at a time:
    shared directories, the disk, the pipe to the guest, and last the kernel's
    host.

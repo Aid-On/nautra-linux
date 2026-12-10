@@ -20,7 +20,6 @@ use crate::sandbox::{
     SandboxPathGrant, SandboxStatus, apply_landlock, fill_random, init_rss_handle, peak_rss_mib,
 };
 use crate::snapshot::SnapshotArchive;
-use crate::switch::SwitchAttachment;
 use crate::tls_inspect::{MitmCa, VmiTlsContext};
 use crate::vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
 use crate::vsock::VsockHost;
@@ -195,9 +194,6 @@ pub struct VmConfig {
     pub workspace_snapshots: Vec<WorkspaceSnapshot>,
     /// Opt-in outbound user-space networking (air-gapped by default).
     pub net: NetConfig,
-    /// Optional virtual Layer-2 switch port for multi-VM labs (enables guest `eth0` even when
-    /// outbound NAT `net.enabled` is false).
-    pub switch: Option<SwitchAttachment>,
     /// Host-side audit telemetry, interactive approval gates, and freeze-on-ask policy.
     pub monitor: MonitorConfig,
     pub vm_timeout: Option<Duration>,
@@ -234,7 +230,6 @@ impl Default for VmConfig {
             data_disk_snapshot_state: None,
             workspace_snapshots: Vec::new(),
             net: NetConfig::default(),
-            switch: None,
             monitor: MonitorConfig::default(),
             vm_timeout: None,
             time_warp: false,
@@ -339,14 +334,6 @@ impl VmSnapshot {
         monitor: Option<MonitorConfig>,
     ) -> Result<Vm> {
         Vm::branch_from_snapshot(self, net, monitor)
-    }
-
-    pub(crate) fn boot_with_runtime_policy(
-        &self,
-        local: &VmConfig,
-        snapshot_dir: &std::path::Path,
-    ) -> Result<Vm> {
-        Vm::boot_for_mcp(self.runtime_branch_config(local)?, snapshot_dir)
     }
 
     fn runtime_branch_config(&self, local: &VmConfig) -> Result<VmConfig> {
@@ -2789,11 +2776,7 @@ impl Vm {
     /// Boot an air-gapped Linux VM with the given [`VmConfig`], waiting until `kwtty` is ready
     /// and mounting any configured host directories over 9P2000.L.
     pub fn boot(cfg: VmConfig) -> Result<Self> {
-        Self::boot_internal(cfg, None, None)
-    }
-
-    pub(crate) fn boot_for_mcp(cfg: VmConfig, snapshot_dir: &std::path::Path) -> Result<Self> {
-        Self::boot_internal(cfg, None, Some(snapshot_dir))
+        Self::boot_internal(cfg, None)
     }
 
     /// Restore a live Linux VM from a [`RamSnapshot`] via `kw_resume`, skipping Linux kernel boot
@@ -2810,14 +2793,10 @@ impl Vm {
         if let Some(m) = monitor {
             cfg.monitor = m;
         }
-        Self::boot_internal(cfg, Some(snap), None)
+        Self::boot_internal(cfg, Some(snap))
     }
 
-    fn boot_internal(
-        mut cfg: VmConfig,
-        ram_restore: Option<&RamSnapshot>,
-        snapshot_dir: Option<&std::path::Path>,
-    ) -> Result<Self> {
+    fn boot_internal(mut cfg: VmConfig, ram_restore: Option<&RamSnapshot>) -> Result<Self> {
         let t_total = Instant::now();
         if !(1..=MAX_VCPUS).contains(&cfg.cpus) {
             bail!("cpus {} out of supported range (1..={MAX_VCPUS})", cfg.cpus);
@@ -2918,12 +2897,6 @@ impl Vm {
 
         // Ensure mounted host directories exist before Landlock locks down filesystem opens
         let mut grants = Vec::with_capacity(cfg.mounts.len());
-        if let Some(dir) = snapshot_dir {
-            grants.push(SandboxPathGrant {
-                path: dir.to_owned(),
-                read_only: false,
-            });
-        }
         for m in &cfg.mounts {
             if !m.host_path.exists() {
                 if !m.read_only && !m.copy_on_write {
@@ -3144,50 +3117,7 @@ impl Vm {
         let mitm_ca_pem = mitm_ca.as_ref().map(|ca| ca.ca_cert_pem().to_string());
 
         // Construct NetStack (with pre-bound PortForward listeners) BEFORE Landlock takes effect.
-        if let Some(att) = cfg.switch.clone() {
-            let raise_irq = state.irq_callback(IRQ_NET_BIT);
-            let port = att.switch.add_port(
-                att.node_name.clone(),
-                att.mac,
-                att.ip,
-                raise_irq.clone(),
-                None,
-            );
-            if net_enabled {
-                let mut net_cfg = cfg.net.clone();
-                net_cfg.enabled = true;
-                let vmi_tls_ctx = if net_cfg.vmi_tls {
-                    Some(VmiTlsContext::new(
-                        state.memory.clone(),
-                        state.memory_bytes,
-                        net_cfg.tls_keylog_file.clone(),
-                    ))
-                } else {
-                    None
-                };
-                let sw_sink = Arc::downgrade(&att.switch);
-                let pid = port.port_id();
-                let uplink = NetStack::with_bound_forwards(
-                    net_cfg,
-                    host_resolvers,
-                    Some(monitor.clone()),
-                    vmi_tls_ctx,
-                    mitm_ca.clone(),
-                    att.mac,
-                    u32::from_be_bytes(att.ip),
-                    true,
-                    Some(Arc::new(move |frame| {
-                        if let Some(switch) = sw_sink.upgrade() {
-                            switch.inject_uplink_reply(pid, frame);
-                        }
-                    })),
-                    raise_irq,
-                    forwards,
-                )?;
-                port.attach_uplink(uplink);
-            }
-            *state.net.lock().unwrap() = Some(port);
-        } else if net_enabled {
+        if net_enabled {
             let mut net_cfg = cfg.net.clone();
             net_cfg.enabled = true;
             let vmi_tls_ctx = if net_cfg.vmi_tls {
