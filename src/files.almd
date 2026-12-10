@@ -1,0 +1,137 @@
+// The host's side of a shared directory: native/share_files.rs. A path is
+// relative to the share, and no part of one is followed when it is a symbolic
+// link. A number below 0 is a Linux error number, negated.
+import self.errno
+
+@extern(rs, "share_files", "sf_share")
+fn sf_share(directory: String, read_only: Bool) -> Int
+
+@extern(rs, "share_files", "sf_stat")
+fn sf_stat(share: Int, path: String) -> List[Int]
+
+@extern(rs, "share_files", "sf_stat_file")
+fn sf_stat_file(file: Int) -> List[Int]
+
+@extern(rs, "share_files", "sf_open")
+fn sf_open(share: Int, path: String, how: Int, mode: Int) -> Int
+
+@extern(rs, "share_files", "sf_close")
+fn sf_close(file: Int) -> Int
+
+@extern(rs, "share_files", "sf_read")
+fn sf_read(file: Int, offset: Int, count: Int) -> Bytes
+
+@extern(rs, "share_files", "sf_write")
+fn sf_write(file: Int, offset: Int, frame: Bytes, from: Int) -> Int
+
+@extern(rs, "share_files", "sf_sync")
+fn sf_sync(file: Int) -> Int
+
+@extern(rs, "share_files", "sf_resize")
+fn sf_resize(file: Int, size: Int) -> Int
+
+@extern(rs, "share_files", "sf_list")
+fn sf_list(share: Int, path: String) -> Bytes
+
+@extern(rs, "share_files", "sf_read_link")
+fn sf_read_link(share: Int, path: String) -> Bytes
+
+@extern(rs, "share_files", "sf_change")
+fn sf_change(share: Int, what: Int, path: String, other: String, numbers: List[Int]) -> Int
+
+@extern(rs, "share_files", "sf_failed")
+fn sf_failed(nothing: Int) -> Int
+
+type Kind = | File | Directory | Link
+
+type Facts = { kind: Kind, mode: Int, links: Int, size: Int, inode: Int, accessed: (Int, Int), modified: (Int, Int), changed: (Int, Int) }
+
+let TO_READ = 1
+
+let TO_WRITE = 2
+
+let TO_APPEND = 4
+
+let TO_EMPTY = 8
+
+let TO_MAKE = 16
+
+let TO_MAKE_NEW = 32
+
+fn kind_of(number: Int) -> Kind = match number {
+  1 => Directory,
+  2 => Link,
+  _ => File,
+}
+
+local fn facts(told: List[Int]) -> Result[Facts, Int] = match told {
+  [kind, mode, links, size, inode, a, an, m, mn, c, cn] => ok({
+    kind: kind_of(kind),
+    mode: mode,
+    links: links,
+    size: size,
+    inode: inode,
+    accessed: (a, an),
+    modified: (m, mn),
+    changed: (c, cn),
+  }),
+  [failed] => err(0 - failed),
+  _ => err(errno.IO),
+}
+
+local fn done(told: Int) -> Result[Int, Int] = if told < 0 then err(0 - told) else ok(told)
+
+local fn got(data: Bytes) -> Result[Bytes, Int] = {
+  guard bytes.is_empty(data) else ok(data)
+  let failed = sf_failed(0)
+  if failed == 0 then ok(data) else err(failed)
+}
+
+// Opens a directory of the host to be shared, and gives its number.
+fn share(directory: String, read_only: Bool) -> Result[Int, Int] = done(sf_share(directory, read_only))
+
+fn stat(share: Int, path: String) -> Result[Facts, Int] = facts(sf_stat(share, path))
+
+fn stat_file(file: Int) -> Result[Facts, Int] = facts(sf_stat_file(file))
+
+fn open(share: Int, path: String, how: Int, mode: Int) -> Result[Int, Int] = done(sf_open(share, path, how, mode))
+
+fn close(file: Int) -> Int = sf_close(file)
+
+fn read(file: Int, offset: Int, count: Int) -> Result[Bytes, Int] = got(sf_read(file, offset, count))
+
+// Writes what is in `frame` after `from`.
+fn write(file: Int, offset: Int, frame: Bytes, from: Int) -> Result[Int, Int] = done(sf_write(file, offset, frame, from))
+
+fn sync(file: Int) -> Result[Int, Int] = done(sf_sync(file))
+
+fn resize(file: Int, size: Int) -> Result[Int, Int] = done(sf_resize(file, size))
+
+// Each entry is its kind (1 byte), its inode (8), the length of its name (2)
+// and its name.
+fn list(share: Int, path: String) -> Result[Bytes, Int] = got(sf_list(share, path))
+
+fn read_link(share: Int, path: String) -> Result[Bytes, Int] = got(sf_read_link(share, path))
+
+fn make_directory(share: Int, path: String, mode: Int) -> Result[Int, Int] = done(sf_change(share, 1, path, "", [mode]))
+
+fn make_link(share: Int, path: String, target: String) -> Result[Int, Int] = done(sf_change(share, 2, path, target, []))
+
+fn remove_file(share: Int, path: String) -> Result[Int, Int] = done(sf_change(share, 3, path, "", []))
+
+fn remove_directory(share: Int, path: String) -> Result[Int, Int] = done(sf_change(share, 4, path, "", []))
+
+fn rename(share: Int, from: String, to: String) -> Result[Int, Int] = done(sf_change(share, 5, from, to, []))
+
+fn set_mode(share: Int, path: String, mode: Int) -> Result[Int, Int] = done(sf_change(share, 6, path, "", [mode]))
+
+let NOW = -1
+
+let AS_IT_IS = -2
+
+// A time is seconds and nanoseconds; the nanoseconds may be NOW or AS_IT_IS.
+fn set_times(share: Int, path: String, accessed: (Int, Int), modified: (Int, Int)) -> Result[Int, Int] = {
+  let (a, an) = accessed
+  let (m, mn) = modified
+  done(sf_change(share, 7, path, "", [a, an, m, mn]))
+}

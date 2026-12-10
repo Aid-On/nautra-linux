@@ -13,3 +13,4 @@ bindings/python/python/**/*.dylib
 *.wasm
 *.erofs
 .DS_Store
+.tools/
