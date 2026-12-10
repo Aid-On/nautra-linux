@@ -103,7 +103,7 @@ impl Machine {
             return Vm::boot(config);
         };
         self.must_have_the_pinned_kernel()?;
-        RamSnapshot::load_with_config(from, &config)?.restore(None)
+        RamSnapshot::load_with_config(from, &config)?.restore()
     }
 
     fn must_have_the_pinned_kernel(&self) -> Result<()> {

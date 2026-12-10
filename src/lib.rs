@@ -9,10 +9,8 @@ mod kernel_wait;
 pub mod kwpatch;
 pub mod kwtty;
 mod limits;
-pub mod monitor;
 pub mod sandbox;
 mod snapshot;
-pub mod vmi;
 pub mod vsock;
 
 pub use cache::{
@@ -23,11 +21,5 @@ pub use fs9p::{WorkspaceDiff, WorkspaceSnapshot};
 pub use host::{BootTimings, MountSpec, RamSnapshot, Vm, VmConfig};
 pub use jit::JitStats;
 pub use kwtty::{ExecOptions, ExecResult};
-pub use monitor::{
-    ApprovalCallback, ApprovalDecision, ApprovalKind, ApprovalRequest, AuditCallback, AuditEvent,
-    Monitor, MonitorConfig, PauseController, is_sensitive_path, open_audit_file,
-    terminal_approval_callback,
-};
 pub use sandbox::{SandboxPathGrant, SandboxStatus, peak_rss_mib};
-pub use vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
 pub use vsock::{VsockListener, VsockStream};

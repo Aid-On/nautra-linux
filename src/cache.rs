@@ -87,13 +87,6 @@ fn distro_base_url(version: &str, base_override: Option<&str>) -> String {
     format!("https://github.com/{RELEASE_REPO}/releases/download/v{version}/")
 }
 
-fn freebsd_base_url(base_override: Option<&str>) -> String {
-    if let Some(base) = base_override {
-        return format!("{base}/freebsd/");
-    }
-    "https://freebsd.deglitch.com/".to_string()
-}
-
 fn validate_version(version: &str) -> Result<()> {
     if version.len() > 128
         || !version
@@ -610,90 +603,6 @@ fn fetch_distro_entry(base: &str, name: &str) -> Result<DistroEntry> {
     Ok(entry)
 }
 
-fn prepare_freebsd_artifacts(
-    engine: &Engine,
-    cache_root: &Path,
-    offline: bool,
-    epoch_enabled: bool,
-    cache_mode: KernelCacheMode,
-) -> Result<ResolvedArtifacts> {
-    let base_override = artifact_base_url()?;
-    let freebsd_base = freebsd_base_url(base_override.as_deref());
-    let fb_dir = cache_root.join("freebsd");
-    fs::create_dir_all(&fb_dir).with_context(|| format!("mkdir {}", fb_dir.display()))?;
-    let kernel_path = fb_dir.join("freebsd.wasm");
-    let root_path = fb_dir.join("freebsd-minimal.uzip");
-
-    // FreeBSD build published 2026-12-04, stass/freebsd-src-wasm@6fb6d500.
-    const KERNEL_SHA: &str = "47269b8784341b764df49efb7e4571ecfd7abcd63d2b7f7afd45688e90ae32d7";
-    const ROOT_SHA: &str = "a1934b33d607369e7aa240028a41a47f91f6b5c8dff23772d4c31a2c17c07334";
-    const KERNEL_SIZE: u64 = 5_067_664;
-    for (path, filename, sha, size) in [
-        (
-            &kernel_path,
-            "kernel-47269b8784341b76.wasm",
-            KERNEL_SHA,
-            KERNEL_SIZE,
-        ),
-        (
-            &root_path,
-            "minimal-a1934b33d607369e.uzip",
-            ROOT_SHA,
-            52_621_312,
-        ),
-    ] {
-        if fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
-            && sha256_file(path).is_ok_and(|digest| digest == sha)
-        {
-            continue;
-        }
-        if offline {
-            bail!(
-                "verified FreeBSD artifact missing at {} in offline mode",
-                path.display()
-            );
-        }
-        download_to_file(
-            &[format!("{freebsd_base}{filename}")],
-            path,
-            sha,
-            Some(size),
-        )?;
-    }
-
-    let t0 = Instant::now();
-    let cwasm_name = format!(
-        "freebsd-{KERNEL_SHA}-wt48-mg1-{}-ep{}.cwasm",
-        std::env::consts::ARCH,
-        if epoch_enabled { 1 } else { 0 }
-    );
-    let cwasm_path = fb_dir.join(cwasm_name);
-    let (module, from_cwasm_cache) = load_or_compile(engine, &cwasm_path, cache_mode, || {
-        let mut raw = Vec::new();
-        File::open(&kernel_path)?
-            .take(KERNEL_SIZE + 1)
-            .read_to_end(&mut raw)?;
-        if raw.len() as u64 != KERNEL_SIZE || sha256_hex(&raw) != KERNEL_SHA {
-            bail!("FreeBSD kernel checksum mismatch");
-        }
-        let patched = crate::kwpatch::ensure_mutable_globals_exported(&raw)?;
-        Module::new(engine, patched)
-    })?;
-
-    Ok(ResolvedArtifacts {
-        module,
-        from_cwasm_cache,
-        load_ms: t0.elapsed().as_millis() as u64,
-        initrd: Vec::new(),
-        datadisk_template: Vec::new(),
-        cmdline: "vfs.root.mountfrom=ufs:/dev/kwblk0.uzip".to_string(),
-        distro_disk: Some(open_distro_disk(&root_path, Some(ROOT_SHA))?),
-        distro_path: Some(root_path),
-        cache_dir: fb_dir,
-        cwasm_path,
-    })
-}
-
 /// Load (or unpack + Cranelift-compile + cache) the SMP Wasm module, initrd, cmdline, and distro.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_artifacts(
@@ -739,13 +648,6 @@ pub fn prepare_artifacts_for_cpus(
     validate_version(version)?;
     if !(1..=crate::host::MAX_VCPUS).contains(&cpus) {
         bail!("unsupported vCPU count {cpus}");
-    }
-    if cpus > 1 && distro_name == Some("freebsd") {
-        bail!("multiple vCPUs require the Linux SMP kernel");
-    }
-    if bundle_override.is_none() && distro_file_override.is_none() && distro_name == Some("freebsd")
-    {
-        return prepare_freebsd_artifacts(engine, cache_root, offline, epoch_enabled, cache_mode);
     }
     let ver_dir = cache_root.join(format!("v{version}"));
     fs::create_dir_all(&ver_dir).with_context(|| format!("mkdir {}", ver_dir.display()))?;
@@ -945,10 +847,6 @@ mod tests {
         assert_eq!(
             distro_base_url("1.2.3", base),
             "https://mirror.internal/unkernel/v1.2.3/"
-        );
-        assert_eq!(
-            freebsd_base_url(base),
-            "https://mirror.internal/unkernel/freebsd/"
         );
         assert_eq!(bundle_urls("1.2.3", None).len(), 2);
         Ok(())

@@ -5,7 +5,6 @@
 
 use crate::kwtty::{ExecOptions, exec_subprocess};
 use crate::limits::{WorkerPermit, Workers};
-use crate::monitor::{ApprovalKind, AuditEvent, Monitor, is_sensitive_path, now_unix_ms};
 use crate::vsock::{VsockHost, VsockStream};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_tempfile::cap_std::fs::{Dir, Metadata, OpenOptions};
@@ -1488,17 +1487,15 @@ pub struct P9Server {
     unattached_conns: Arc<Workers>,
     exports: Mutex<HashMap<String, Arc<ExportSpec>>>,
     next_id: Mutex<u32>,
-    monitor: Option<Arc<Monitor>>,
 }
 
 impl P9Server {
-    pub fn attach(vsock: &Arc<VsockHost>, monitor: Option<Arc<Monitor>>) -> Arc<Self> {
+    pub fn attach(vsock: &Arc<VsockHost>) -> Arc<Self> {
         let server = Arc::new(Self {
             open_files: Arc::default(),
             unattached_conns: Arc::default(),
             exports: Mutex::new(HashMap::new()),
             next_id: Mutex::new(0),
-            monitor,
         });
         let srv = server.clone();
         vsock.listen_with_limit(P9_VSOCK_PORT, MAX_P9_CONNS, move |stream| {
@@ -1757,7 +1754,6 @@ impl P9Server {
             msize: DEFAULT_MSIZE,
             export: None,
             fids: fids::Fids::default(),
-            monitor: self.monitor.clone(),
         };
 
         loop {
@@ -1855,7 +1851,6 @@ struct FidState {
     can_write: bool,
     invalidated: bool,
     dir_entries: Option<Vec<DirCacheEntry>>,
-    write_approved: bool,
 }
 
 struct P9ConnSession {
@@ -1863,7 +1858,6 @@ struct P9ConnSession {
     msize: u32,
     export: Option<Arc<ExportSpec>>,
     fids: fids::Fids,
-    monitor: Option<Arc<Monitor>>,
 }
 
 impl P9ConnSession {
@@ -1888,7 +1882,6 @@ impl P9ConnSession {
                 state.can_write = false;
                 state.file = None;
                 state.dir_entries = None;
-                state.write_approved = false;
             }
         }
     }
@@ -1905,131 +1898,6 @@ impl P9ConnSession {
         })
     }
 
-    fn audit_fs(
-        &self,
-        exp: &ExportSpec,
-        op: &str,
-        rel_path: &Path,
-        target_rel: Option<&Path>,
-        bytes: Option<usize>,
-        decision: &str,
-    ) {
-        let target_str = target_rel.map(|t| format_guest_rel(&exp.guest_path, t));
-        let target_sensitive = target_rel.is_some_and(|t| is_sensitive_path(&t.to_string_lossy()));
-        self.audit_fs_raw(
-            exp,
-            op,
-            rel_path,
-            target_str,
-            target_sensitive,
-            bytes,
-            decision,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn audit_fs_raw(
-        &self,
-        exp: &ExportSpec,
-        op: &str,
-        rel_path: &Path,
-        target_path: Option<String>,
-        target_sensitive: bool,
-        bytes: Option<usize>,
-        decision: &str,
-    ) {
-        let Some(mon) = &self.monitor else { return };
-        let path_str = format_guest_rel(&exp.guest_path, rel_path);
-        let sensitive = is_sensitive_path(&rel_path.to_string_lossy()) || target_sensitive;
-        mon.emit(AuditEvent::FsOp {
-            ts_ms: now_unix_ms(),
-            mount: exp.guest_path.clone(),
-            op: op.to_string(),
-            path: path_str,
-            target_path,
-            bytes,
-            sensitive,
-            decision: decision.to_string(),
-            proc: mon.p9_proc(),
-        });
-    }
-
-    fn gate_fs_write(
-        &self,
-        exp: &ExportSpec,
-        op: &str,
-        rel_path: &Path,
-        target_rel: Option<&Path>,
-    ) -> std::result::Result<(), u32> {
-        let target_display = target_rel.map(|t| format_guest_rel(&exp.guest_path, t));
-        let target_sensitive = target_rel.is_some_and(|t| is_sensitive_path(&t.to_string_lossy()));
-        self.gate_fs_write_raw(exp, op, rel_path, target_display, target_sensitive)
-    }
-
-    fn gate_fs_write_raw(
-        &self,
-        exp: &ExportSpec,
-        op: &str,
-        rel_path: &Path,
-        target_display: Option<String>,
-        target_sensitive: bool,
-    ) -> std::result::Result<(), u32> {
-        let Some(mon) = &self.monitor else {
-            return Ok(());
-        };
-        if !mon.ask_fs_write() {
-            return Ok(());
-        }
-        let target_path = format_guest_rel(&exp.guest_path, rel_path);
-        let detail = target_display
-            .as_deref()
-            .map(|t| format!("{op} -> {t}"))
-            .or_else(|| Some(op.to_string()));
-        let dec = mon.request_approval(
-            ApprovalKind::FsWrite,
-            &target_path,
-            target_path.clone(),
-            detail,
-        );
-        if !dec.is_allowed() {
-            self.audit_fs_raw(
-                exp,
-                op,
-                rel_path,
-                target_display,
-                target_sensitive,
-                None,
-                "deny_user",
-            );
-            return Err(EACCES);
-        }
-        Ok(())
-    }
-
-    fn gate_sensitive_read(
-        &self,
-        exp: &ExportSpec,
-        rel_path: &Path,
-    ) -> std::result::Result<(), u32> {
-        let Some(mon) = &self.monitor else {
-            return Ok(());
-        };
-        if !mon.ask_sensitive_read() || !is_sensitive_path(&rel_path.to_string_lossy()) {
-            return Ok(());
-        }
-        let target_path = format_guest_rel(&exp.guest_path, rel_path);
-        let dec = mon.request_approval(
-            ApprovalKind::FsSensitiveRead,
-            &target_path,
-            target_path.clone(),
-            Some("sensitive_read".to_string()),
-        );
-        if !dec.is_allowed() {
-            self.audit_fs(exp, "open_read", rel_path, None, None, "deny_user");
-            return Err(EACCES);
-        }
-        Ok(())
-    }
     fn handle(
         &mut self,
         exports: &Mutex<HashMap<String, Arc<ExportSpec>>>,
@@ -2110,7 +1978,6 @@ impl P9ConnSession {
                     can_write: false,
                     invalidated: false,
                     dir_entries: None,
-                    write_approved: false,
                 },
             );
             let mut w = Writer::new(24);
@@ -2245,7 +2112,6 @@ impl P9ConnSession {
                             can_write: false,
                             invalidated: false,
                             dir_entries: None,
-                            write_approved: false,
                         },
                     );
                 }
@@ -2272,7 +2138,6 @@ impl P9ConnSession {
                 if f.rel_path.as_os_str().is_empty() {
                     return Err(EBUSY);
                 }
-                self.gate_fs_write(&exp, "remove", &f.rel_path, None)?;
                 if let Some(cow) = &exp.cow {
                     cow.lock()
                         .unwrap()
@@ -2292,7 +2157,6 @@ impl P9ConnSession {
                     }
                 }
                 self.invalidate_fids_under(&f.rel_path);
-                self.audit_fs(&exp, "remove", &f.rel_path, None, None, "allow");
                 Ok(Writer::new(HDR_LEN))
             }
             TSTATFS => {
@@ -2321,12 +2185,6 @@ impl P9ConnSession {
                         let read = acc == 0 || acc == 2;
                         let write = acc == 1 || acc == 2;
                         let truncate = (flags & O_TRUNC) != 0;
-                        if read || (write && !truncate) {
-                            self.gate_sensitive_read(&exp, &rel_path)?;
-                        }
-                        if write || truncate {
-                            self.gate_fs_write(&exp, "open_write", &rel_path, None)?;
-                        }
                         let st2 = if write || truncate {
                             let mut g = cow.lock().unwrap();
                             g.edit_file(
@@ -2352,19 +2210,6 @@ impl P9ConnSession {
                         f.cow_open = true;
                         f.can_read = read;
                         f.can_write = write;
-                        f.write_approved = write || truncate;
-                        self.audit_fs(
-                            &exp,
-                            if write || truncate {
-                                "open_write"
-                            } else {
-                                "open_read"
-                            },
-                            &rel_path,
-                            None,
-                            None,
-                            "allow",
-                        );
                         let mut w = Writer::new(32);
                         w.cow_qid(&st2);
                         w.u32(0);
@@ -2391,12 +2236,6 @@ impl P9ConnSession {
                     let write = acc == 1 || acc == 2;
                     let truncate = (flags & O_TRUNC) != 0;
                     let append = (flags & O_APPEND) != 0;
-                    if read {
-                        self.gate_sensitive_read(&exp, &rel_path)?;
-                    }
-                    if write || truncate {
-                        self.gate_fs_write(&exp, "open_write", &rel_path, None)?;
-                    }
                     let mut oo = OpenOptions::new();
                     oo.read(read).write(write).truncate(truncate).append(append);
                     configure_open_options(&mut oo, None);
@@ -2409,19 +2248,6 @@ impl P9ConnSession {
                     f.cow_open = false;
                     f.can_read = read;
                     f.can_write = write;
-                    f.write_approved = write || truncate;
-                    self.audit_fs(
-                        &exp,
-                        if write || truncate {
-                            "open_write"
-                        } else {
-                            "open_read"
-                        },
-                        &rel_path,
-                        None,
-                        None,
-                        "allow",
-                    );
                     let mut w = Writer::new(32);
                     w.qid(&m2, &rel_path);
                     w.u32(0);
@@ -2458,10 +2284,6 @@ impl P9ConnSession {
                 let excl = (flags & O_EXCL) != 0;
                 if let Some(cow) = &exp.cow {
                     let existing = cow.lock().unwrap().stat_entry(&exp.root, &new_rel).ok();
-                    if existing.is_some() && !excl && (read || !truncate) {
-                        self.gate_sensitive_read(&exp, &new_rel)?;
-                    }
-                    self.gate_fs_write(&exp, "create", &new_rel, None)?;
                     let st = {
                         let mut g = cow.lock().unwrap();
                         let key = norm_rel_key(&new_rel);
@@ -2500,7 +2322,6 @@ impl P9ConnSession {
                         }
                         g.stat_entry(&exp.root, &new_rel)?
                     };
-                    self.audit_fs(&exp, "create", &new_rel, None, None, "allow");
                     self.fids.move_to(fid, new_rel);
                     let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
                     f.is_dir = false;
@@ -2510,7 +2331,6 @@ impl P9ConnSession {
                     f.can_write = true;
                     f.invalidated = false;
                     f.dir_entries = None;
-                    f.write_approved = true;
                     let mut w = Writer::new(32);
                     w.cow_qid(&st);
                     w.u32(0);
@@ -2518,10 +2338,6 @@ impl P9ConnSession {
                 }
 
                 let host_path = export_entry(&exp.root, &new_rel)?;
-                if read {
-                    self.gate_sensitive_read(&exp, &new_rel)?;
-                }
-                self.gate_fs_write(&exp, "create", &new_rel, None)?;
 
                 let mut oo = OpenOptions::new();
                 oo.read(read)
@@ -2537,7 +2353,6 @@ impl P9ConnSession {
                 let file = self.open_fid_file(&oo, &host_path)?;
                 let meta = Metadata::from_file(&file).map_err(io_to_errno)?;
 
-                self.audit_fs(&exp, "create", &new_rel, None, None, "allow");
                 let qid_rel = new_rel.clone();
                 self.fids.move_to(fid, new_rel);
                 let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
@@ -2548,7 +2363,6 @@ impl P9ConnSession {
                 f.can_write = true;
                 f.invalidated = false;
                 f.dir_entries = None;
-                f.write_approved = true;
 
                 let mut w = Writer::new(32);
                 w.qid(&meta, &qid_rel);
@@ -2568,7 +2382,6 @@ impl P9ConnSession {
                     f.rel_path.clone()
                 };
                 let new_rel = parent_rel.join(name);
-                self.gate_fs_write(&exp, "mkdir", &new_rel, None)?;
                 if let Some(cow) = &exp.cow {
                     let st = {
                         let mut g = cow.lock().unwrap();
@@ -2603,7 +2416,6 @@ impl P9ConnSession {
                         );
                         g.stat_entry(&exp.root, &new_rel)?
                     };
-                    self.audit_fs(&exp, "mkdir", &new_rel, None, None, "allow");
                     let mut w = Writer::new(24);
                     w.cow_qid(&st);
                     return Ok(w);
@@ -2615,7 +2427,6 @@ impl P9ConnSession {
                     .map_err(io_to_errno)?;
                 let _ = set_unix_mode(&host_path, mode & HOST_MODE_MASK);
                 let meta = host_path.metadata().map_err(io_to_errno)?;
-                self.audit_fs(&exp, "mkdir", &new_rel, None, None, "allow");
                 let mut w = Writer::new(24);
                 w.qid(&meta, &new_rel);
                 Ok(w)
@@ -2639,14 +2450,6 @@ impl P9ConnSession {
                     .as_ref()
                     .is_some_and(|cow| cow.lock().unwrap().image_metadata.is_some());
                 validate_symlink_target(&new_key, target, allow_absolute)?;
-                let target_sensitive = is_sensitive_path(target);
-                self.gate_fs_write_raw(
-                    &exp,
-                    "symlink",
-                    &new_rel,
-                    Some(target.to_string()),
-                    target_sensitive,
-                )?;
                 if let Some(cow) = &exp.cow {
                     let st = {
                         let mut g = cow.lock().unwrap();
@@ -2664,15 +2467,6 @@ impl P9ConnSession {
                         );
                         g.stat_entry(&exp.root, &new_rel)?
                     };
-                    self.audit_fs_raw(
-                        &exp,
-                        "symlink",
-                        &new_rel,
-                        Some(target.to_string()),
-                        target_sensitive,
-                        None,
-                        "allow",
-                    );
                     let mut w = Writer::new(24);
                     w.cow_qid(&st);
                     return Ok(w);
@@ -2680,15 +2474,6 @@ impl P9ConnSession {
                 let host_path = export_entry(&exp.root, &new_rel)?;
                 create_symlink(target, &host_path)?;
                 let meta = host_path.metadata().map_err(io_to_errno)?;
-                self.audit_fs_raw(
-                    &exp,
-                    "symlink",
-                    &new_rel,
-                    Some(target.to_string()),
-                    target_sensitive,
-                    None,
-                    "allow",
-                );
                 let mut w = Writer::new(24);
                 w.qid(&meta, &new_rel);
                 Ok(w)
@@ -2708,12 +2493,6 @@ impl P9ConnSession {
                     f.rel_path.clone()
                 };
                 let target_rel = parent_rel.join(name);
-                let op = if (flags & AT_REMOVEDIR) != 0 {
-                    "rmdir"
-                } else {
-                    "unlink"
-                };
-                self.gate_fs_write(&exp, op, &target_rel, None)?;
                 if let Some(cow) = &exp.cow {
                     cow.lock().unwrap().remove_entry(
                         &exp.root,
@@ -2735,7 +2514,6 @@ impl P9ConnSession {
                     }
                 }
                 self.invalidate_fids_under(&target_rel);
-                self.audit_fs(&exp, op, &target_rel, None, None, "allow");
                 Ok(Writer::new(HDR_LEN))
             }
             TRENAMEAT | TRENAME => {
@@ -2767,8 +2545,6 @@ impl P9ConnSession {
                 if from_rel.as_os_str().is_empty() {
                     return Err(EBUSY);
                 }
-                self.gate_sensitive_read(&exp, &from_rel)?;
-                self.gate_fs_write(&exp, "rename", &from_rel, Some(&to_rel))?;
                 let from_is_dir = if let Some(cow) = &exp.cow {
                     let mut g = cow.lock().unwrap();
                     let is_dir = g.stat_entry(&exp.root, &from_rel).is_ok_and(|st| st.is_dir);
@@ -2793,7 +2569,6 @@ impl P9ConnSession {
                                 continue;
                             };
                             f.dir_entries = None;
-                            f.write_approved = false;
                             let Ok(rest) = f.rel_path.strip_prefix(&from_rel) else {
                                 continue;
                             };
@@ -2802,7 +2577,6 @@ impl P9ConnSession {
                         }
                     }
                 }
-                self.audit_fs(&exp, "rename", &from_rel, Some(&to_rel), None, "allow");
                 Ok(Writer::new(HDR_LEN))
             }
             TREADLINK => {
@@ -2903,18 +2677,10 @@ impl P9ConnSession {
                 let _an = r.u64()?;
                 let _ms = r.u64()?;
                 let _mn = r.u64()?;
-                let (rel_path, already_approved) = {
+                let rel_path = {
                     let f = self.get_valid_fid(fid)?;
-                    (f.rel_path.clone(), f.write_approved)
+                    f.rel_path.clone()
                 };
-                if (valid & 9) != 0 && !already_approved {
-                    let op = if (valid & 8) != 0 {
-                        "truncate"
-                    } else {
-                        "chmod"
-                    };
-                    self.gate_fs_write(&exp, op, &rel_path, None)?;
-                }
                 if let Some(cow) = &exp.cow {
                     let mut g = cow.lock().unwrap();
                     let new_size = ((valid & 8) != 0).then_some(size);
@@ -2969,14 +2735,6 @@ impl P9ConnSession {
                             file.set_len(size).map_err(io_to_errno)?;
                         }
                     }
-                }
-                if (valid & 9) != 0 {
-                    let op = if (valid & 8) != 0 {
-                        "truncate"
-                    } else {
-                        "chmod"
-                    };
-                    self.audit_fs(&exp, op, &rel_path, None, None, "allow");
                 }
                 Ok(Writer::new(HDR_LEN))
             }
@@ -3131,7 +2889,7 @@ impl P9ConnSession {
                 let offset = r.u64()?;
                 let count = r.u32()? as usize;
                 let data = r.bytes(count)?;
-                let (rel_path, write_approved) = {
+                let rel_path = {
                     let f = self.fids.get(&fid).ok_or(EBADF)?;
                     if f.is_dir {
                         return Err(EISDIR);
@@ -3145,14 +2903,8 @@ impl P9ConnSession {
                     if exp.cow.is_none() && f.file.is_none() {
                         return Err(EBADF);
                     }
-                    (f.rel_path.clone(), f.write_approved)
+                    f.rel_path.clone()
                 };
-                if !write_approved {
-                    self.gate_fs_write(&exp, "write", &rel_path, None)?;
-                    if let Some(f) = self.fids.get_mut(&fid) {
-                        f.write_approved = true;
-                    }
-                }
                 if let Some(cow) = &exp.cow {
                     let f = self.fids.get(&fid).ok_or(EBADF)?;
                     if f.invalidated || !f.can_write || !f.cow_open {
@@ -3168,7 +2920,6 @@ impl P9ConnSession {
                             Ok(())
                         },
                     )?;
-                    self.audit_fs(&exp, "write", &rel_path, None, Some(data.len()), "allow");
                     let mut w = Writer::new(16);
                     w.u32(data.len() as u32);
                     return Ok(w);
@@ -3178,7 +2929,6 @@ impl P9ConnSession {
                     return Err(EBADF);
                 };
                 let n = file_write_at(file, data, offset).map_err(io_to_errno)?;
-                self.audit_fs(&exp, "write", &rel_path, None, Some(n), "allow");
                 let mut w = Writer::new(16);
                 w.u32(n as u32);
                 Ok(w)
@@ -3228,20 +2978,6 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
-}
-
-fn format_guest_rel(mount_root: &str, rel: &Path) -> String {
-    let base = mount_root.trim_end_matches('/');
-    let rel_s = rel.to_string_lossy().replace('\\', "/");
-    if rel_s.is_empty() {
-        if base.is_empty() {
-            "/".to_string()
-        } else {
-            base.to_string()
-        }
-    } else {
-        format!("{base}/{rel_s}")
-    }
 }
 
 fn is_reserved_windows_name(name: &str) -> bool {
@@ -3873,7 +3609,7 @@ mod tests {
         let file = folder.join("note");
         fs::write(&file, b"workspace data")?;
         let vsock = VsockHost::new(Arc::new(|| {}));
-        let export = P9Server::attach(&vsock, None).add_export(host.path(), "/work", false)?;
+        let export = P9Server::attach(&vsock).add_export(host.path(), "/work", false)?;
         let folder = export.host_root.join("folder");
         let file = folder.join("note");
         for (path, mode) in [(&file, 0), (&file, 0o640), (&folder, 0o750)] {
@@ -4001,13 +3737,12 @@ mod tests {
         Ok(())
     }
 
-    fn test_session(monitor: Option<Arc<Monitor>>) -> P9ConnSession {
+    fn test_session() -> P9ConnSession {
         P9ConnSession {
             open_files: Arc::default(),
             msize: DEFAULT_MSIZE,
             export: None,
             fids: fids::Fids::default(),
-            monitor,
         }
     }
 
@@ -4267,43 +4002,17 @@ mod tests {
     }
 
     #[test]
-    fn cow_open_modes_enforce_read_write_flags_and_sensitive_copy_up_gate() -> Result<()> {
-        use crate::monitor::{ApprovalDecision, MonitorConfig, PauseController};
-
+    fn cow_open_modes_enforce_read_write_flags() -> Result<()> {
         let host = tempfile::tempdir()?;
-        fs::write(host.path().join(".env"), b"SECRET=123\n")?;
         fs::write(host.path().join("plain.txt"), b"hello")?;
 
-        let requested = Arc::new(Mutex::new(Vec::<String>::new()));
-        let req_clone = requested.clone();
-        let monitor = Monitor::new(
-            MonitorConfig {
-                ask_sensitive_read: true,
-                ask_fs_write: false,
-                approval_callback: Some(Arc::new(move |req| {
-                    req_clone.lock().unwrap().push(req.target.clone());
-                    ApprovalDecision::DenyOnce
-                })),
-                ..MonitorConfig::default()
-            },
-            PauseController::new(wasmtime::Engine::default()),
-        );
-
         let vsock = VsockHost::new(Arc::new(|| {}));
-        let server = P9Server::attach(&vsock, Some(monitor.clone()));
+        let server = P9Server::attach(&vsock);
         let export =
             server.add_export_with_cow(host.path(), "/work", false, Some(CowLayer::default()))?;
 
-        let mut session = test_session(Some(monitor));
+        let mut session = test_session();
         p9_attach(&mut session, &server.exports, 1, &export.name).unwrap();
-
-        // Non-truncating O_WRONLY open on a sensitive file must trigger gate_sensitive_read.
-        p9_walk(&mut session, &server.exports, 1, 2, &[".env"]).unwrap();
-        assert_eq!(
-            p9_lopen(&mut session, &server.exports, 2, 1).err(),
-            Some(EACCES)
-        );
-        assert_eq!(requested.lock().unwrap().as_slice(), &["/work/.env"]);
 
         // O_WRONLY open on a normal file allows TWRITE and forbids TREAD with EBADF.
         p9_walk(&mut session, &server.exports, 1, 3, &["plain.txt"]).unwrap();
@@ -4333,11 +4042,11 @@ mod tests {
         fs::create_dir(host.path().join("move_me"))?;
 
         let vsock = VsockHost::new(Arc::new(|| {}));
-        let server = P9Server::attach(&vsock, None);
+        let server = P9Server::attach(&vsock);
         let export =
             server.add_export_with_cow(host.path(), "/work", false, Some(CowLayer::default()))?;
 
-        let mut session = test_session(None);
+        let mut session = test_session();
         p9_attach(&mut session, &server.exports, 1, &export.name).unwrap();
 
         // Hold a directory FID on `sub`, unlink `sub`, replace `sub` with a symlink, and ensure
@@ -4405,10 +4114,10 @@ mod tests {
         // Live TSYMLINK rejects escaping relative and absolute targets on normal workspaces.
         let host = tempfile::tempdir()?;
         let vsock = VsockHost::new(Arc::new(|| {}));
-        let server = P9Server::attach(&vsock, None);
+        let server = P9Server::attach(&vsock);
         let export =
             server.add_export_with_cow(host.path(), "/work", false, Some(CowLayer::default()))?;
-        let mut session = test_session(None);
+        let mut session = test_session();
         p9_attach(&mut session, &server.exports, 1, &export.name).unwrap();
         assert_eq!(
             p9_symlink(&mut session, &server.exports, 1, "esc1", "../outside").err(),
@@ -4455,13 +4164,13 @@ mod tests {
 
         let host = tempfile::tempdir()?;
         let vsock = VsockHost::new(Arc::new(|| {}));
-        let server = P9Server::attach(&vsock, None);
+        let server = P9Server::attach(&vsock);
 
         // 1. :rw mount strips S_ISUID / S_ISGID on create, mkdir, and chmod.
         let rw_dir = host.path().join("rw");
         fs::create_dir(&rw_dir)?;
         let rw_exp = server.add_export(&rw_dir, "/rw", false)?;
-        let mut rw_session = test_session(None);
+        let mut rw_session = test_session();
         p9_attach(&mut rw_session, &server.exports, 1, &rw_exp.name).unwrap();
         p9_lcreate(&mut rw_session, &server.exports, 1, "suid_bin", 2, 0o6755).unwrap();
         let rw_file_mode = fs::metadata(rw_dir.join("suid_bin"))?.permissions().mode();
@@ -4521,13 +4230,13 @@ mod tests {
         }
 
         let vsock = VsockHost::new(Arc::new(|| {}));
-        let server = P9Server::attach(&vsock, None);
+        let server = P9Server::attach(&vsock);
         let rw_exp = server.add_export(host.path(), "/rw", true)?;
         let cow_exp =
             server.add_export_with_cow(host.path(), "/cow", false, Some(CowLayer::default()))?;
 
         for exp in [rw_exp, cow_exp] {
-            let mut session = test_session(None);
+            let mut session = test_session();
             p9_attach(&mut session, &server.exports, 1, &exp.name).unwrap();
             let mut offset = 0u64;
             let mut seen = 0usize;
@@ -4566,7 +4275,7 @@ mod tests {
     fn export_names_use_random_tokens_and_reject_duplicate_attach() -> Result<()> {
         let host = tempfile::tempdir()?;
         let vsock = VsockHost::new(Arc::new(|| {}));
-        let server = P9Server::attach(&vsock, None);
+        let server = P9Server::attach(&vsock);
         let exp = server.add_export(host.path(), "/work", true)?;
         let suffix = exp
             .name
@@ -4579,7 +4288,7 @@ mod tests {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         );
 
-        let mut s1 = test_session(None);
+        let mut s1 = test_session();
         assert_eq!(
             p9_attach(&mut s1, &server.exports, 1, "m0").err(),
             Some(ENOENT)
@@ -4589,7 +4298,7 @@ mod tests {
         p9_attach(&mut s1, &server.exports, 2, &exp.name).unwrap();
 
         // A second independent connection cannot attach to an already-claimed export.
-        let mut s2 = test_session(None);
+        let mut s2 = test_session();
         assert_eq!(
             p9_attach(&mut s2, &server.exports, 1, &exp.name).err(),
             Some(EACCES)
@@ -4625,7 +4334,7 @@ mod tests {
             .insert("deleted.txt".into(), CowEntry::Whiteout);
 
         let vsock = VsockHost::new(Arc::new(|| {}));
-        let server = P9Server::attach(&vsock, None);
+        let server = P9Server::attach(&vsock);
         server.add_export_with_cow(host.path(), "/work", false, Some(layer))?;
         let mut snap = server.snapshot_workspace("/work")?;
         drop(server);
