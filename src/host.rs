@@ -2796,10 +2796,7 @@ impl Vm {
         Self::boot_internal(cfg, Some(snap))
     }
 
-    fn boot_internal(
-        mut cfg: VmConfig,
-        ram_restore: Option<&RamSnapshot>,
-    ) -> Result<Self> {
+    fn boot_internal(mut cfg: VmConfig, ram_restore: Option<&RamSnapshot>) -> Result<Self> {
         let t_total = Instant::now();
         if !(1..=MAX_VCPUS).contains(&cfg.cpus) {
             bail!("cpus {} out of supported range (1..={MAX_VCPUS})", cfg.cpus);
