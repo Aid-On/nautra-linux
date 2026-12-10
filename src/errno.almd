@@ -1,0 +1,30 @@
+// The numbers Linux gives its errors, whatever the host calls them.
+let NOT_PERMITTED = 1
+
+let NO_ENTRY = 2
+
+let IO = 5
+
+let BAD_FILE = 9
+
+let NO_ACCESS = 13
+
+let BUSY = 16
+
+let NOT_DIRECTORY = 20
+
+let IS_DIRECTORY = 21
+
+let INVALID = 22
+
+let TOO_MANY_FILES = 23
+
+let NO_SPACE = 28
+
+let READ_ONLY = 30
+
+let NAME_TOO_LONG = 36
+
+let PROTOCOL = 71
+
+let NOT_SUPPORTED = 95

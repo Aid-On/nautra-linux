@@ -1,0 +1,20 @@
+[package]
+name = "nautra_linux"
+version = "0.12.0"
+almide = "0.71.1"
+description = "Boots Linux compiled to WebAssembly, for nautra run --linux"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Aid-On/nautra-linux"
+
+[permissions]
+allow = []
+native = ["."]
+
+[permissions.test]
+allow = ["FS.read", "FS.write"]
+fs = { read = ["/tmp"], write = ["/tmp"] }
+
+[native-deps]
+cap-std = "4.0.3"
+cap-fs-ext = "=4.0.3"
+libc = "0.2"

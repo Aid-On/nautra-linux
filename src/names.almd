@@ -1,0 +1,116 @@
+// What a guest holds: a number for every name it has looked up, open or not,
+// until it needs the memory back. Those are as many as a source tree has
+// files, so the bound is on the memory they take here, for one connection.
+//
+// A name that was moved goes on at its new path. One that was removed keeps
+// what it had open, as Linux programs expect, and has no path any more.
+import self.files
+
+type Name = { path: String, is_directory: Bool, file: Int?, can_read: Bool, can_write: Bool, gone: Bool }
+
+type Names = { held: Map[Int, Name], at: Map[String, List[Int]], size: Int }
+
+let MOST_BYTES = 67108864
+
+// What a name takes besides its path, which is held twice.
+let OVERHEAD = 320
+
+fn new() -> Names = { held: [:], at: [:], size: 0 }
+
+fn cost(path: String) -> Int = OVERHEAD + 2 * string.len(path)
+
+fn get(names: Names, number: Int) -> Name? = map.get(names.held, number)
+
+fn has_room(names: Names, path: String) -> Bool = names.size + cost(path) <= MOST_BYTES
+
+local fn write_down(mut names: Names, number: Int, path: String) -> Unit = {
+  names.at[path] = (map.get(names.at, path) ?? []) + [number]
+  names.size = names.size + cost(path)
+}
+
+local fn cross_out(mut names: Names, number: Int, path: String) -> Unit = {
+  let left = (map.get(names.at, path) ?? []) |> list.filter((other) => other != number)
+  if list.is_empty(left) then {
+    names.at = map.remove(names.at, path)
+  } else {
+    names.at[path] = left
+  }
+  names.size = names.size - cost(path)
+}
+
+fn drop(mut names: Names, number: Int) -> Name? = {
+  let name = map.get(names.held, number)!
+  names.held = map.remove(names.held, number)
+  if name.gone then {
+    names.size = names.size - cost("")
+  } else {
+    cross_out(names, number, name.path)
+  }
+  match name.file {
+    some(file) => {
+      let _ = files.close(file)
+    },
+    none => (),
+  }
+  some(name)
+}
+
+fn hold(mut names: Names, number: Int, name: Name) -> Unit = {
+  let _ = drop(names, number)
+  names.held[number] = name
+  write_down(names, number, name.path)
+}
+
+// Changes what is open under a name, and not its path.
+fn change(mut names: Names, number: Int, name: Name) -> Unit = {
+  names.held[number] = name
+}
+
+fn drop_all(mut names: Names) -> Unit = {
+  for name in map.values(names.held) {
+    match name.file {
+      some(file) => {
+        let _ = files.close(file)
+      },
+      none => (),
+    }
+  }
+  names = new()
+}
+
+fn is_under(path: String, above: String) -> Bool = path == above or above == "" or string.starts_with(
+  path,
+  above + "/",
+)
+
+// A file has nothing under it, so only a directory needs all names read.
+local fn under(names: Names, path: String, is_directory: Bool) -> List[Int] = if is_directory then {
+  map.to_list(names.held) |> list.filter(((_, name)) => not name.gone and is_under(name.path, path)) |> list.map(((number, _)) => number)
+} else map.get(names.at, path) ?? []
+
+fn removed(mut names: Names, path: String, is_directory: Bool) -> Unit = {
+  for number in under(names, path, is_directory) {
+    match map.get(names.held, number) {
+      some(name) => {
+        cross_out(names, number, name.path)
+        names.size = names.size + cost("")
+        names.held[number] = { ...name, path: "", gone: true }
+      },
+      none => (),
+    }
+  }
+}
+
+fn moved(mut names: Names, from: String, to: String, is_directory: Bool) -> Unit = {
+  for number in under(names, from, is_directory) {
+    match map.get(names.held, number) {
+      some(name) => {
+        let path = to + string.drop(name.path, string.len(from))
+        cross_out(names, number, name.path)
+        names.held[number] = { ...name, path: path }
+        write_down(names, number, path)
+      },
+      none => (),
+    }
+  }
+}

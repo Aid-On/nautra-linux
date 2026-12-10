@@ -1,0 +1,700 @@
+// Answers a Linux guest that has directories of the host: 9P2000.L, the
+// protocol Linux mounts them with. One frame in, one frame out.
+//
+// What a guest sends is whatever it likes, so every number is read only where
+// the frame has it, a name is one name and never a way up, and a share that is
+// read-only is refused here and again by native/share_files.rs.
+import self.errno
+import self.files
+import self.names
+
+// A directory the guest may have: `key` is the name the guest's mount gives,
+// which nobody else is told, and it is good for one connection.
+type Share = { id: Int, key: String, read_only: Bool }
+
+type Session = { size: Int, share: Share?, names: names.Names, listing: Listing? }
+
+type Listing = { number: Int, data: Bytes, starts: List[Int] }
+
+type Field = { text: String, after: Int }
+
+let HEADER = 7
+
+let MOST_FRAME = 131072
+
+let MOST_PATH = 4096
+
+let MOST_ENTRIES = 65536
+
+let VERSION = "9P2000.L"
+
+let SHARED_MODE = 0o1777
+
+let ONLY_READ = 0
+
+let ONLY_WRITE = 1
+
+let OPEN_MODE = 3
+
+let OPEN_NEW = 0x80
+
+let OPEN_EMPTY = 0x200
+
+let OPEN_APPEND = 0x400
+
+let SET_MODE = 1
+
+let SET_SIZE = 8
+
+let SET_ACCESSED = 16
+
+let SET_MODIFIED = 32
+
+let SET_ACCESSED_TO = 128
+
+let SET_MODIFIED_TO = 256
+
+fn new_session() -> Session = {
+  size: MOST_FRAME,
+  share: none,
+  names: names.new(),
+  listing: none,
+}
+
+// Closes what the guest had open.
+fn end(mut session: Session) -> Unit = {
+  names.drop_all(session.names)
+  session.listing = none
+}
+
+// ── What a frame says ──
+local fn u8(frame: Bytes, at: Int) -> Result[Int, Int] = option.to_result(
+  bytes.get(frame, at),
+  errno.PROTOCOL,
+)
+
+local fn u16(frame: Bytes, at: Int) -> Result[Int, Int] = option.to_result(
+  bytes.get_u16_le(frame, at),
+  errno.PROTOCOL,
+)
+
+local fn u32(frame: Bytes, at: Int) -> Result[Int, Int] = option.to_result(
+  bytes.get_u32_le(frame, at),
+  errno.PROTOCOL,
+)
+
+// A size or a place in a file. Half of what 64 bits hold is more than any.
+local fn place(frame: Bytes, at: Int) -> Result[Int, Int] = {
+  let number = option.to_result(bytes.get_i64_le(frame, at), errno.PROTOCOL)!
+  guard number >= 0 else err(errno.INVALID)
+  ok(number)
+}
+
+local fn text(frame: Bytes, at: Int) -> Result[Field, Int] = {
+  let from = at + 2
+  let after = from + u16(frame, at)!
+  guard after <= bytes.len(frame) else err(errno.PROTOCOL)
+  match bytes.to_string(bytes.slice(frame, from, after)) {
+    ok(said) => ok({ text: said, after: after }),
+    err(_) => err(errno.INVALID),
+  }
+}
+
+// ── Names ──
+local fn one_name(name: String) -> Result[String, Int] = {
+  guard name != "" and name != "." and name != ".." else err(errno.INVALID)
+  guard not string.contains(name, "/") and not string.contains(name, "\u{0}") else err(errno.INVALID)
+  guard bytes.len(bytes.from_string(name)) <= 255 else err(errno.NAME_TOO_LONG)
+  ok(name)
+}
+
+local fn child(directory: String, name: String) -> Result[String, Int] = {
+  let path = if directory == "" then one_name(name)!
+  else directory + "/" + one_name(name)!
+  guard bytes.len(bytes.from_string(path)) <= MOST_PATH else err(errno.NAME_TOO_LONG)
+  ok(path)
+}
+
+local fn parent(path: String) -> String = match string.last_index_of(path, "/") {
+  some(at) => string.take(path, at),
+  none => "",
+}
+
+local fn step(from: String, name: String) -> Result[String, Int] = match name {
+  ".." => ok(parent(from)),
+  "." => ok(from),
+  _ => child(from, name),
+}
+
+// A link may name only what the guest was given: the host's programs follow
+// it too, from outside.
+local fn check_target(path: String, target: String) -> Result[String, Int] = {
+  guard target != "" and not string.contains(target, "\u{0}") else err(errno.INVALID)
+  guard bytes.len(bytes.from_string(target)) <= MOST_PATH else err(errno.NAME_TOO_LONG)
+  guard not string.starts_with(target, "/") else err(errno.NO_ACCESS)
+  var depth = list.len(string.split(path, "/")) - 1
+  for part in string.split(target, "/") {
+    depth = depth + match part {
+      "" => 0,
+      "." => 0,
+      ".." => -1,
+      _ => 1,
+    }
+    guard depth >= 0 else err(errno.NO_ACCESS)
+  }
+  ok(target)
+}
+
+local fn held(session: Session, number: Int) -> Result[names.Name, Int] = option.to_result(
+  names.get(session.names, number),
+  errno.BAD_FILE,
+)
+
+// A name that still has a path.
+local fn named(session: Session, number: Int) -> Result[names.Name, Int] = {
+  let name = held(session, number)!
+  guard not name.gone else err(errno.NO_ENTRY)
+  ok(name)
+}
+
+local fn directory(session: Session, number: Int) -> Result[names.Name, Int] = {
+  let name = named(session, number)!
+  guard name.is_directory else err(errno.NOT_DIRECTORY)
+  ok(name)
+}
+
+local fn closed_name(path: String, is_directory: Bool) -> names.Name = {
+  path: path,
+  is_directory: is_directory,
+  file: none,
+  can_read: false,
+  can_write: false,
+  gone: false,
+}
+
+// ── What an answer says ──
+local fn add_text(mut answer: Bytes, said: Bytes) -> Unit = {
+  bytes.append_u16_le(answer, bytes.len(said))
+  bytes.append_bytes(answer, said)
+}
+
+local fn kind_number(kind: files.Kind) -> Int = match kind {
+  files.Directory => 0x80,
+  files.Link => 0x02,
+  files.File => 0,
+}
+
+local fn add_identity(mut answer: Bytes, facts: files.Facts) -> Unit = {
+  bytes.append_u8(answer, kind_number(facts.kind))
+  bytes.append_u32_le(answer, int.band(facts.modified.0, 0xffffffff))
+  bytes.append_i64_le(answer, facts.inode)
+}
+
+local fn identity(facts: files.Facts) -> Bytes = {
+  var answer = bytes.new()
+  add_identity(answer, facts)
+  answer
+}
+
+// The last number is how much to read or write at once: 0 for as much as fits.
+local fn opened(facts: files.Facts) -> Bytes = {
+  var answer = identity(facts)
+  bytes.append_u32_le(answer, 0)
+  answer
+}
+
+local fn type_number(kind: files.Kind) -> Int = match kind {
+  files.Directory => 0o040000,
+  files.Link => 0o120000,
+  files.File => 0o100000,
+}
+
+local fn attributes(facts: files.Facts) -> Bytes = {
+  var answer = bytes.new()
+  bytes.append_i64_le(answer, 0x7ff)
+  add_identity(answer, facts)
+  bytes.append_u32_le(answer, int.bor(type_number(facts.kind), facts.mode))
+  bytes.append_u32_le(answer, 1000)
+  bytes.append_u32_le(answer, 1000)
+  for number in [
+    facts.links,
+    0,
+    facts.size,
+    4096,
+    (facts.size + 511) / 512,
+    facts.accessed.0,
+    facts.accessed.1,
+    facts.modified.0,
+    facts.modified.1,
+    facts.changed.0,
+    facts.changed.1,
+    0,
+    0,
+    0,
+    0
+  ] {
+    bytes.append_i64_le(answer, number)
+  }
+  answer
+}
+
+// ── What a guest asks ──
+local fn agree(mut session: Session, frame: Bytes) -> Result[Bytes, Int] = {
+  let asked = u32(frame, 7)!
+  let version = text(frame, 11)!.text
+  end(session)
+  session.size = int.clamp(asked, 4096, MOST_FRAME)
+  var answer = bytes.new()
+  bytes.append_u32_le(answer, session.size)
+  let spoken = if string.starts_with(version, VERSION) then VERSION else "unknown"
+  add_text(answer, bytes.from_string(spoken))
+  ok(answer)
+}
+
+// `shares` are the ones no connection has taken yet.
+local fn attach(mut session: Session, shares: List[Share], frame: Bytes) -> Result[Bytes, Int] = {
+  let number = u32(frame, 7)!
+  guard names.get(session.names, number) == none and names.has_room(session.names, "") else err(errno.NO_SPACE)
+  let user = text(frame, 15)!
+  let key = text(frame, user.after)!.text
+  let share = match session.share {
+    some(share) => if share.key == key then share
+    else err(errno.NO_ACCESS)!,
+    none => option.to_result(list.find(shares, (share) => share.key == key), errno.NO_ENTRY)!,
+  }
+  let facts = files.stat(share.id, "")!
+  guard facts.kind == files.Directory else err(errno.NOT_DIRECTORY)
+  session.share = some(share)
+  names.hold(session.names, number, closed_name("", true))
+  ok(identity(facts))
+}
+
+local fn walk(mut session: Session, share: Share, frame: Bytes) -> Result[Bytes, Int] = {
+  let number = u32(frame, 7)!
+  let wanted = u32(frame, 11)!
+  let count = u16(frame, 15)!
+  let start = named(session, number)!
+  guard count <= 16 and (number == wanted or names.get(session.names, wanted) == none) else err(errno.INVALID)
+  var path = start.path
+  var is_directory = start.is_directory
+  var at = 17
+  var found = 0
+  var answer = bytes.new()
+  var going = true
+  while going and found < count {
+    let name = text(frame, at)!
+    let next = if is_directory then step(path, name.text)
+    else err(errno.NOT_DIRECTORY)
+    let met = match next {
+      ok(to) => files.stat(share.id, to),
+      err(failed) => err(failed),
+    }
+    match met {
+      ok(facts) => {
+        add_identity(answer, facts)
+        path = next ?? path
+        is_directory = facts.kind == files.Directory
+        at = name.after
+        found = found + 1
+      },
+      err(failed) => {
+        guard found > 0 else err(failed)
+        going = false
+      },
+    }
+  }
+  if found == count then {
+    guard number == wanted or names.has_room(session.names, path) else err(errno.TOO_MANY_FILES)
+    names.hold(session.names, wanted, closed_name(path, is_directory))
+  } else ()
+  var told = bytes.new()
+  bytes.append_u16_le(told, found)
+  ok(told + answer)
+}
+
+local fn reads(flags: Int) -> Bool = int.band(flags, OPEN_MODE) != ONLY_WRITE
+
+local fn writes(flags: Int) -> Bool = int.band(flags, OPEN_MODE) != ONLY_READ
+
+local fn has(flags: Int, one: Int) -> Bool = int.band(flags, one) != 0
+
+local fn how(flags: Int, also: Int) -> Int = [
+  (reads(flags), files.TO_READ),
+  (writes(flags), files.TO_WRITE),
+  (has(flags, OPEN_APPEND), files.TO_APPEND),
+  (has(flags, OPEN_EMPTY), files.TO_EMPTY)
+] |> list.filter(((asked, _)) => asked) |> list.fold(also, (all, (_, one)) => int.bor(all, one))
+
+local fn open(mut session: Session, share: Share, frame: Bytes) -> Result[Bytes, Int] = {
+  let number = u32(frame, 7)!
+  let flags = u32(frame, 11)!
+  guard not (share.read_only and (writes(flags) or has(flags, OPEN_EMPTY))) else err(errno.READ_ONLY)
+  let name = named(session, number)!
+  guard name.file == none else err(errno.BUSY)
+  let facts = files.stat(share.id, name.path)!
+  if facts.kind != files.File then {
+    names.change(session.names, number, { ...name, is_directory: facts.kind == files.Directory })
+    ok(opened(facts))
+  } else {
+    let file = files.open(share.id, name.path, how(flags, 0), 0)!
+    let now = { ...name, is_directory: false, file: some(file), can_read: reads(flags), can_write: writes(flags) }
+    names.change(session.names, number, now)
+    ok(opened(files.stat_file(file)!))
+  }
+}
+
+local fn make_file(mut session: Session, share: Share, frame: Bytes) -> Result[Bytes, Int] = {
+  let number = u32(frame, 7)!
+  let name = text(frame, 11)!
+  let flags = u32(frame, name.after)!
+  let mode = int.band(u32(frame, name.after + 4)!, SHARED_MODE)
+  let path = child(directory(session, number)!.path, name.text)!
+  guard names.has_room(session.names, path) else err(errno.TOO_MANY_FILES)
+  let make = if has(flags, OPEN_NEW) then files.TO_MAKE_NEW
+  else files.TO_MAKE
+  let file = files.open(share.id, path, int.bor(how(flags, make), files.TO_WRITE), mode)!
+  let made = { ...closed_name(path, false), file: some(file), can_read: reads(flags), can_write: true }
+  names.hold(session.names, number, made)
+  ok(opened(files.stat_file(file)!))
+}
+
+local fn make_directory(session: Session, share: Share, frame: Bytes) -> Result[Bytes, Int] = {
+  let within = directory(session, u32(frame, 7)!)!
+  let name = text(frame, 11)!
+  let path = child(within.path, name.text)!
+  let _ = files.make_directory(share.id, path, int.band(u32(frame, name.after)!, SHARED_MODE))!
+  ok(identity(files.stat(share.id, path)!))
+}
+
+local fn make_link(session: Session, share: Share, frame: Bytes) -> Result[Bytes, Int] = {
+  let within = directory(session, u32(frame, 7)!)!
+  let name = text(frame, 11)!
+  let path = child(within.path, name.text)!
+  let target = check_target(path, text(frame, name.after)!.text)!
+  let _ = files.make_link(share.id, path, target)!
+  ok(identity(files.stat(share.id, path)!))
+}
+
+local fn unlink(mut session: Session, share: Share, path: String, is_directory: Bool) -> Result[Bytes, Int] = {
+  let _ = (if is_directory then files.remove_directory(share.id, path)
+  else files.remove_file(share.id, path))!
+  names.removed(session.names, path, is_directory)
+  ok(bytes.new())
+}
+
+local fn unlink_at(mut session: Session, share: Share, frame: Bytes) -> Result[Bytes, Int] = {
+  let within = directory(session, u32(frame, 7)!)!
+  let name = text(frame, 11)!
+  let path = child(within.path, name.text)!
+  unlink(session, share, path, has(u32(frame, name.after)!, 0x200))
+}
+
+// The number is let go whether or not what it names could be removed.
+local fn remove(mut session: Session, share: Share, frame: Bytes) -> Result[Bytes, Int] = {
+  let number = u32(frame, 7)!
+  let name = option.to_result(names.drop(session.names, number), errno.BAD_FILE)!
+  guard not share.read_only else err(errno.READ_ONLY)
+  guard not name.gone else err(errno.NO_ENTRY)
+  guard name.path != "" else err(errno.BUSY)
+  unlink(session, share, name.path, name.is_directory)
+}
+
+local fn move(mut session: Session, share: Share, from: String, to: String) -> Result[Bytes, Int] = {
+  guard from != "" else err(errno.BUSY)
+  guard from != to else ok(bytes.new())
+  let moving = files.stat(share.id, from)!
+  let _ = files.rename(share.id, from, to)!
+  let is_directory = moving.kind == files.Directory
+  names.removed(session.names, to, is_directory)
+  names.moved(session.names, from, to, is_directory)
+  ok(bytes.new())
+}
+
+local fn rename_at(mut session: Session, share: Share, frame: Bytes) -> Result[Bytes, Int] = {
+  let was = text(frame, 11)!
+  let from = child(directory(session, u32(frame, 7)!)!.path, was.text)!
+  let name = text(frame, was.after + 4)!.text
+  let to = child(directory(session, u32(frame, was.after)!)!.path, name)!
+  move(session, share, from, to)
+}
+
+local fn rename(mut session: Session, share: Share, frame: Bytes) -> Result[Bytes, Int] = {
+  let from = named(session, u32(frame, 7)!)!.path
+  let to = child(directory(session, u32(frame, 11)!)!.path, text(frame, 15)!.text)!
+  move(session, share, from, to)
+}
+
+local fn read_link(session: Session, share: Share, frame: Bytes) -> Result[Bytes, Int] = {
+  let target = files.read_link(share.id, named(session, u32(frame, 7)!)!.path)!
+  var answer = bytes.new()
+  add_text(answer, target)
+  ok(answer)
+}
+
+local fn look(session: Session, share: Share, frame: Bytes) -> Result[Bytes, Int] = {
+  let name = held(session, u32(frame, 7)!)!
+  match name.file {
+    some(file) => ok(attributes(files.stat_file(file)!)),
+    none => ok(attributes(files.stat(share.id, named(session, u32(frame, 7)!)!.path)!)),
+  }
+}
+
+local fn time(frame: Bytes, at: Int, valid: Int, set: Int, to: Int) -> Result[(Int, Int), Int] = {
+  guard has(valid, set) else ok((0, files.AS_IT_IS))
+  guard has(valid, to) else ok((0, files.NOW))
+  let seconds = option.to_result(bytes.get_i64_le(frame, at), errno.PROTOCOL)!
+  let rest = place(frame, at + 8)!
+  guard rest < 1000000000 else err(errno.INVALID)
+  ok((seconds, rest))
+}
+
+// An owner is told nothing is wrong and is not changed: everything here is
+// the host user's.
+local fn change(session: Session, share: Share, frame: Bytes) -> Result[Bytes, Int] = {
+  let name = held(session, u32(frame, 7)!)!
+  let valid = u32(frame, 11)!
+  let mode = int.band(u32(frame, 15)!, SHARED_MODE)
+  if has(valid, SET_SIZE) then {
+    let size = place(frame, 27)!
+    match name.file {
+      some(file) => {
+        guard name.can_write else err(errno.BAD_FILE)
+        let _ = files.resize(file, size)!
+      },
+      none => {
+        guard not name.gone else err(errno.NO_ENTRY)
+        let file = files.open(share.id, name.path, files.TO_WRITE, 0)!
+        let resized = files.resize(file, size)
+        let _ = files.close(file)
+        let _ = resized!
+      },
+    }
+  } else ()
+  if has(valid, SET_MODE) then {
+    guard not name.gone else err(errno.NO_ENTRY)
+    let _ = files.set_mode(share.id, name.path, mode)!
+  } else ()
+  if has(valid, SET_ACCESSED) or has(valid, SET_MODIFIED) then {
+    guard not name.gone else err(errno.NO_ENTRY)
+    let accessed = time(frame, 35, valid, SET_ACCESSED, SET_ACCESSED_TO)!
+    let modified = time(frame, 51, valid, SET_MODIFIED, SET_MODIFIED_TO)!
+    let _ = files.set_times(share.id, name.path, accessed, modified)!
+  } else ()
+  ok(bytes.new())
+}
+
+local fn add_entry(mut data: Bytes, kind: Int, inode: Int, name: Bytes) -> Unit = {
+  bytes.append_u8(data, kind)
+  bytes.append_i64_le(data, inode)
+  add_text(data, name)
+}
+
+local fn listed(share: Share, number: Int, path: String) -> Result[Listing, Int] = {
+  let here = files.stat(share.id, path)!
+  var data = bytes.new()
+  add_entry(data, 1, here.inode, bytes.from_string("."))
+  add_entry(data, 1, files.stat(share.id, parent(path))!.inode, bytes.from_string(".."))
+  bytes.append_bytes(data, files.list(share.id, path)!)
+  var starts: List[Int] = []
+  var at = 0
+  while at < bytes.len(data) {
+    guard list.len(starts) < MOST_ENTRIES else err(errno.NO_SPACE)
+    list.push(starts, at)
+    at = at + 11 + u16(data, at + 9)!
+  }
+  ok({ number: number, data: data, starts: starts })
+}
+
+// One directory's listing is kept at a time: a guest that reads another
+// starts that one anew, and a place in a listing is the number of an entry.
+local fn read_directory(mut session: Session, share: Share, frame: Bytes) -> Result[Bytes, Int] = {
+  let number = u32(frame, 7)!
+  let from = place(frame, 11)!
+  let most = int.min(u32(frame, 19)!, session.size - 11)
+  let name = directory(session, number)!
+  let kept = match session.listing {
+    some(listing) => if from > 0 and listing.number == number then some(listing) else none,
+    none => none,
+  }
+  let listing = match kept {
+    some(listing) => listing,
+    none => listed(share, number, name.path)!,
+  }
+  session.listing = some(listing)
+  var entries = bytes.new()
+  var next = from
+  var going = true
+  while going {
+    match list.get(listing.starts, next) {
+      none => {
+        going = false
+      },
+      some(at) => {
+        let length = u16(listing.data, at + 9)!
+        if bytes.len(entries) + 24 + length > most then {
+          going = false
+        } else {
+          let kind = files.kind_of(u8(listing.data, at)!)
+          next = next + 1
+          bytes.append_u8(entries, kind_number(kind))
+          bytes.append_u32_le(entries, 0)
+          bytes.append_bytes(entries, bytes.slice(listing.data, at + 1, at + 9))
+          bytes.append_i64_le(entries, next)
+          bytes.append_u8(entries, type_number(kind) / 4096)
+          bytes.append_bytes(entries, bytes.slice(listing.data, at + 9, at + 11 + length))
+        }
+      },
+    }
+  }
+  var answer = bytes.new()
+  bytes.append_u32_le(answer, bytes.len(entries))
+  ok(answer + entries)
+}
+
+local fn read(session: Session, frame: Bytes) -> Result[Bytes, Int] = {
+  let name = held(session, u32(frame, 7)!)!
+  let most = int.min(u32(frame, 19)!, session.size - 11)
+  guard not name.is_directory else err(errno.IS_DIRECTORY)
+  guard name.can_read else err(errno.BAD_FILE)
+  let file = option.to_result(name.file, errno.BAD_FILE)!
+  let data = files.read(file, place(frame, 11)!, most)!
+  var answer = bytes.new()
+  bytes.append_u32_le(answer, bytes.len(data))
+  ok(answer + data)
+}
+
+local fn write(session: Session, frame: Bytes) -> Result[Bytes, Int] = {
+  let name = held(session, u32(frame, 7)!)!
+  guard u32(frame, 19)! == bytes.len(frame) - 23 else err(errno.PROTOCOL)
+  guard not name.is_directory else err(errno.IS_DIRECTORY)
+  guard name.can_write else err(errno.BAD_FILE)
+  let file = option.to_result(name.file, errno.BAD_FILE)!
+  let count = files.write(file, place(frame, 11)!, frame, 23)!
+  var answer = bytes.new()
+  bytes.append_u32_le(answer, count)
+  ok(answer)
+}
+
+local fn sync(session: Session, frame: Bytes) -> Result[Bytes, Int] = {
+  match held(session, u32(frame, 7)!)!.file {
+    some(file) => {
+      let _ = files.sync(file)!
+    },
+    none => (),
+  }
+  ok(bytes.new())
+}
+
+// The host's free space is not told: there is room, and no more is said.
+local fn room(session: Session, frame: Bytes) -> Result[Bytes, Int] = {
+  let _ = held(session, u32(frame, 7)!)!
+  var answer = bytes.new()
+  bytes.append_u32_le(answer, 0x01021997)
+  bytes.append_u32_le(answer, 4096)
+  for number in [
+    1048576,
+    524288,
+    524288,
+    100000,
+    50000,
+    0
+  ] {
+    bytes.append_i64_le(answer, number)
+  }
+  bytes.append_u32_le(answer, 255)
+  ok(answer)
+}
+
+// Each guest has its directories to itself, so it needs no lock of the
+// host's: it is told that it has the lock, and that nobody else does.
+local fn lock(session: Session, frame: Bytes) -> Result[Bytes, Int] = {
+  let _ = held(session, u32(frame, 7)!)!
+  ok(bytes.from_list([0]))
+}
+
+local fn locked(session: Session, frame: Bytes) -> Result[Bytes, Int] = {
+  let _ = held(session, u32(frame, 7)!)!
+  guard bytes.len(frame) >= 32 else err(errno.PROTOCOL)
+  ok(bytes.from_list([2]) + bytes.slice(frame, 12, bytes.len(frame)))
+}
+
+local fn let_go(mut session: Session, frame: Bytes) -> Result[Bytes, Int] = {
+  let _ = option.to_result(names.drop(session.names, u32(frame, 7)!), errno.BAD_FILE)!
+  ok(bytes.new())
+}
+
+// ── One frame ──
+local fn changes_the_host(asked: Int) -> Bool = list.contains(
+  [
+    14,
+    16,
+    20,
+    26,
+    72,
+    74,
+    76,
+    118
+  ],
+  asked,
+)
+
+local fn ask(mut session: Session, share: Share, asked: Int, frame: Bytes) -> Result[Bytes, Int] = {
+  guard not (share.read_only and changes_the_host(asked)) else err(errno.READ_ONLY)
+  match asked {
+    8 => room(session, frame),
+    12 => open(session, share, frame),
+    14 => make_file(session, share, frame),
+    16 => make_link(session, share, frame),
+    20 => rename(session, share, frame),
+    22 => read_link(session, share, frame),
+    24 => look(session, share, frame),
+    26 => change(session, share, frame),
+    40 => read_directory(session, share, frame),
+    50 => sync(session, frame),
+    52 => lock(session, frame),
+    54 => locked(session, frame),
+    70 => err(errno.NOT_PERMITTED),
+    72 => make_directory(session, share, frame),
+    74 => rename_at(session, share, frame),
+    76 => unlink_at(session, share, frame),
+    110 => walk(session, share, frame),
+    116 => read(session, frame),
+    118 => write(session, frame),
+    120 => let_go(session, frame),
+    122 => remove(session, share, frame),
+    _ => err(errno.NOT_SUPPORTED),
+  }
+}
+
+local fn answer_to(mut session: Session, shares: List[Share], asked: Int, frame: Bytes) -> Result[Bytes, Int] = match asked {
+  100 => agree(session, frame),
+  102 => err(errno.NOT_SUPPORTED),
+  104 => attach(session, shares, frame),
+  108 => ok(bytes.new()),
+  _ => match session.share {
+    some(share) => ask(session, share, asked, frame),
+    none => err(errno.BAD_FILE),
+  },
+}
+
+local fn framed(asked: Int, tag: Int, said: Bytes) -> Bytes = {
+  var answer = bytes.new()
+  bytes.append_u32_le(answer, HEADER + bytes.len(said))
+  bytes.append_u8(answer, asked)
+  bytes.append_u16_le(answer, tag)
+  answer + said
+}
+
+// Answers one whole frame. `shares` are the ones no connection has yet.
+fn answer(mut session: Session, shares: List[Share], frame: Bytes) -> Bytes = {
+  let asked = bytes.get(frame, 4) ?? 0
+  let tag = bytes.get_u16_le(frame, 5) ?? 0
+  match answer_to(session, shares, asked, frame) {
+    ok(said) => framed(asked + 1, tag, said),
+    err(failed) => {
+      var said = bytes.new()
+      bytes.append_u32_le(said, failed)
+      framed(7, tag, said)
+    },
+  }
+}

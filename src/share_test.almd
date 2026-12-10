@@ -1,0 +1,368 @@
+import fs
+import self.errno
+import self.files
+import self.share
+
+local fn u16(number: Int) -> Bytes = {
+  var out = bytes.new()
+  bytes.append_u16_le(out, number)
+  out
+}
+
+local fn u32(number: Int) -> Bytes = {
+  var out = bytes.new()
+  bytes.append_u32_le(out, number)
+  out
+}
+
+local fn u64(number: Int) -> Bytes = {
+  var out = bytes.new()
+  bytes.append_i64_le(out, number)
+  out
+}
+
+local fn text(said: String) -> Bytes = {
+  let data = bytes.from_string(said)
+  u16(bytes.len(data)) + data
+}
+
+local fn frame(asked: Int, parts: List[Bytes]) -> Bytes = {
+  let said = list.fold(parts, bytes.new(), (all, part) => all + part)
+  u32(7 + bytes.len(said)) + bytes.from_list([asked]) + u16(9) + said
+}
+
+// What an answer says after its header, or the error number in it.
+local fn ask(mut session: share.Session, shares: List[share.Share], asked: Int, parts: List[Bytes]) -> Result[Bytes, Int] = {
+  let answer = share.answer(session, shares, frame(asked, parts))
+  assert_eq(bytes.get_u32_le(answer, 0), some(bytes.len(answer)))
+  assert_eq(bytes.get_u16_le(answer, 5), some(9))
+  let said = bytes.slice(answer, 7, bytes.len(answer))
+  if bytes.get(answer, 4) == some(7) then err(bytes.get_u32_le(said, 0) ?? -1)
+  else {
+    assert_eq(bytes.get(answer, 4), some(asked + 1))
+    ok(said)
+  }
+}
+
+local fn failed(answer: Result[Bytes, Int]) -> Int = match answer {
+  ok(_) => 0,
+  err(number) => number,
+}
+
+local effect fn place(name: String) -> String = {
+  let path = "/tmp/share-test-${name}"
+  if fs.exists(path) then fs.remove_all(path)!
+  else ()
+  fs.mkdir_p(path)!
+  path
+}
+
+// A session whose number 1 is the directory itself.
+local effect fn joined(mut session: share.Session, path: String, read_only: Bool) -> Unit = {
+  let number = files.share(path, read_only) ?? -1
+  let shares: List[share.Share] = [
+    { id: number, key: "secret", read_only: read_only }
+  ]
+  assert(result.is_ok(ask(session, [], 100, [u32(8192), text("9P2000.L")])))
+  assert(result.is_ok(ask(session, shares, 104, [u32(1), u32(-1), text("user"), text("secret"), u32(0)])))
+}
+
+local fn walk(mut session: share.Session, from: Int, to: Int, path: List[String]) -> Int = failed(ask(session, [], 110, [u32(from), u32(to), u16(list.len(path))] + list.map(path, text)))
+
+local fn open(mut session: share.Session, number: Int, flags: Int) -> Int = failed(ask(session, [], 12, [u32(number), u32(flags)]))
+
+local fn read(mut session: share.Session, number: Int) -> String = match ask(
+  session,
+  [],
+  116,
+  [u32(number), u64(0), u32(4096)],
+) {
+  ok(said) => bytes.to_string_lossy(bytes.slice(said, 4, bytes.len(said))),
+  err(number) => "error ${number}",
+}
+
+local fn write(mut session: share.Session, number: Int, at: Int, said: String) -> Int = {
+  let data = bytes.from_string(said)
+  failed(ask(session, [], 118, [u32(number), u64(at), u32(bytes.len(data)), data]))
+}
+
+local fn list_names(mut session: share.Session, number: Int, most: Int) -> List[String] = {
+  var found: List[String] = []
+  var next = 0
+  var going = true
+  while going {
+    let said = ask(session, [], 40, [u32(number), u64(next), u32(most)]) ?? bytes.new()
+    var at = 4
+    going = bytes.len(said) > 4
+    while at < bytes.len(said) {
+      let length = bytes.get_u16_le(said, at + 22) ?? 0
+      list.push(found, bytes.to_string_lossy(bytes.slice(said, at + 24, at + 24 + length)))
+      next = bytes.get_i64_le(said, at + 13) ?? 0
+      at = at + 24 + length
+    }
+  }
+  list.sort(found)
+}
+
+test "a directory is given to the one who knows its name, once" {
+  let path = place("attach")!
+  let number = files.share(path, false) ?? -1
+  let shares: List[share.Share] = [
+    { id: number, key: "secret", read_only: false }
+  ]
+  var session = share.new_session()
+  let attach = (key: String) => [u32(1), u32(-1), text("user"), text(key), u32(0)]
+  assert_eq(walk(session, 1, 2, []), errno.BAD_FILE)
+  assert_eq(failed(ask(session, shares, 104, attach("guess"))), errno.NO_ENTRY)
+  assert_eq(failed(ask(session, [], 104, attach("secret"))), errno.NO_ENTRY)
+  assert_eq(failed(ask(session, shares, 104, attach("secret"))), 0)
+  assert_eq(session.share?.id, some(number))
+}
+
+test "files are made, written, read and listed" {
+  let path = place("files")!
+  var session = share.new_session()
+  joined(session, path, false)!
+  assert_eq(walk(session, 1, 2, []), 0)
+  assert_eq(failed(ask(session, [], 14, [u32(2), text("aux.c"), u32(2), u32(0o644), u32(0)])), 0)
+  assert_eq(write(session, 2, 0, "hello"), 0)
+  assert_eq(write(session, 2, 5, " you"), 0)
+  assert_eq(read(session, 2), "hello you")
+  assert_eq(fs.read_text(path + "/aux.c")!, "hello you")
+  fs.mkdir_p(path + "/d")!
+  for i in 0..<400 {
+    fs.write_text(path + "/d/file-${i}", "x")!
+  }
+  assert_eq(walk(session, 1, 3, ["d"]), 0)
+  assert_eq(open(session, 3, 0), 0)
+  let found = list_names(session, 3, 900)
+  assert_eq(list.len(found), 402)
+  assert_eq(list.len(list.unique(found)), 402)
+  assert_eq(failed(ask(session, [], 116, [u32(3), u64(0), u32(10)])), errno.IS_DIRECTORY)
+  share.end(session)
+}
+
+test "a name that moves goes on, and one that is removed keeps what it had open" {
+  let path = place("moves")!
+  fs.mkdir_p(path + "/a/b")!
+  fs.write_text(path + "/a/b/f", "inside")!
+  fs.write_text(path + "/over", "old")!
+  var session = share.new_session()
+  joined(session, path, false)!
+  assert_eq(walk(session, 1, 2, ["a", "b", "f"]), 0)
+  assert_eq(walk(session, 1, 3, ["a", "b"]), 0)
+  assert_eq(walk(session, 1, 4, ["over"]), 0)
+  assert_eq(open(session, 4, 0), 0)
+  let move = (from: String, to: String) => [u32(1), text(from), u32(1), text(to)]
+  assert_eq(failed(ask(session, [], 74, move("a", "z"))), 0)
+  assert_eq(walk(session, 3, 5, ["f"]), 0)
+  assert_eq(open(session, 2, 0), 0)
+  assert_eq(read(session, 2), "inside")
+  assert_eq(failed(ask(session, [], 76, [u32(3), text("f"), u32(0)])), 0)
+  assert_eq(read(session, 2), "inside")
+  assert_eq(failed(ask(session, [], 24, [u32(2), u64(0x7ff)])), 0)
+  assert_eq(walk(session, 2, 6, []), errno.NO_ENTRY)
+  assert_eq(open(session, 5, 0), errno.NO_ENTRY)
+  fs.write_text(path + "/new", "new")!
+  assert_eq(failed(ask(session, [], 74, move("new", "over"))), 0)
+  assert_eq(read(session, 4), "old")
+  assert_eq(walk(session, 1, 6, ["over"]), 0)
+  assert_eq(open(session, 6, 0), 0)
+  assert_eq(read(session, 6), "new")
+  assert_eq(failed(ask(session, [], 76, [u32(1), text("z"), u32(0x200)])), 39)
+  share.end(session)
+}
+
+test "no path leaves the directory" {
+  let path = place("escape")!
+  fs.mkdir_p(path + "/in/sub")!
+  fs.write_text(path + "/outside", "no")!
+  let all = files.share(path, false) ?? -1
+  assert(result.is_ok(files.make_link(all, "in/link", "../outside")))
+  assert(result.is_ok(files.make_link(all, "in/up", "..")))
+  assert(result.is_ok(files.make_link(all, "beside", "outside")))
+  assert_eq(files.open(all, "beside", files.TO_READ, 0), err(40))
+  assert_eq(files.open(all, "in/link", files.TO_READ, 0), err(40))
+  assert(result.is_err(files.open(all, "in/up/outside", files.TO_READ, 0)))
+  var session = share.new_session()
+  joined(session, path + "/in", false)!
+  assert_eq(walk(session, 1, 2, ["..", "..", "outside"]), 0)
+  assert_eq(walk(session, 1, 3, ["sub", "..", "..", "link"]), 0)
+  assert_eq(open(session, 3, 0), 0)
+  assert_eq(read(session, 3), "error ${errno.BAD_FILE}")
+  for name in ["a/b", "", "../outside"] {
+    assert_eq(walk(session, 1, 4, [name]), errno.INVALID)
+  }
+  assert_eq(walk(session, 1, 5, ["up"]), 0)
+  assert_eq(walk(session, 5, 6, ["outside"]), errno.NOT_DIRECTORY)
+  let link = (name: String, target: String) => [u32(1), text(name), text(target), u32(0)]
+  assert_eq(failed(ask(session, [], 16, link("x", "/etc"))), errno.NO_ACCESS)
+  assert_eq(failed(ask(session, [], 16, link("x", "sub/../../outside"))), errno.NO_ACCESS)
+  assert_eq(failed(ask(session, [], 16, link("x", "sub/../sub"))), 0)
+  share.end(session)
+}
+
+test "a directory that is read-only changes nothing" {
+  let path = place("read-only")!
+  fs.write_text(path + "/f", "kept")!
+  var session = share.new_session()
+  joined(session, path, true)!
+  assert_eq(walk(session, 1, 2, ["f"]), 0)
+  for flags in [1, 2, 0x200] {
+    assert_eq(open(session, 2, flags), errno.READ_ONLY)
+  }
+  assert_eq(open(session, 2, 0), 0)
+  assert_eq(read(session, 2), "kept")
+  assert_eq(write(session, 2, 0, "gone"), errno.READ_ONLY)
+  assert_eq(failed(ask(session, [], 72, [u32(1), text("d"), u32(0o755), u32(0)])), errno.READ_ONLY)
+  assert_eq(failed(ask(session, [], 76, [u32(1), text("f"), u32(0)])), errno.READ_ONLY)
+  assert_eq(failed(ask(session, [], 122, [u32(2)])), errno.READ_ONLY)
+  let direct = files.share(path, true) ?? -1
+  assert_eq(files.open(direct, "f", files.TO_WRITE, 0), err(errno.READ_ONLY))
+  assert_eq(files.remove_file(direct, "f"), err(errno.READ_ONLY))
+  assert_eq(files.set_mode(direct, "f", 0), err(errno.READ_ONLY))
+  assert_eq(fs.read_text(path + "/f")!, "kept")
+  share.end(session)
+}
+
+test "a size, a mode and a time are set" {
+  let path = place("change")!
+  fs.write_text(path + "/f", "hello you")!
+  var session = share.new_session()
+  joined(session, path, false)!
+  assert_eq(walk(session, 1, 2, ["f"]), 0)
+  let change = (valid: Int, mode: Int, size: Int, when: Int) => [
+    u32(2),
+    u32(valid),
+    u32(mode),
+    u32(0),
+    u32(0),
+    u64(size),
+    u64(0),
+    u64(0),
+    u64(when),
+    u64(5)
+  ]
+  assert_eq(failed(ask(session, [], 26, change(8, 0, 5, 0))), 0)
+  assert_eq(fs.read_text(path + "/f")!, "hello")
+  assert_eq(failed(ask(session, [], 26, change(1, 0o6711, 0, 0))), 0)
+  assert_eq(failed(ask(session, [], 26, change(288, 0, 0, 1000000000))), 0)
+  let said = ask(session, [], 24, [u32(2), u64(0x7ff)]) ?? bytes.new()
+  assert_eq(bytes.get_u32_le(said, 21), some(0o100711))
+  assert_eq(bytes.get_i64_le(said, 89), some(1000000000))
+  assert_eq(failed(ask(session, [], 26, change(8, 0, -1, 0))), errno.INVALID)
+  share.end(session)
+}
+
+test "a frame that is cut short is refused" {
+  let path = place("short")!
+  var session = share.new_session()
+  joined(session, path, false)!
+  for asked in 0..<128 {
+    if asked != 100 and asked != 108 then {
+      for length in 0..<40 {
+        let said = bytes.repeat(bytes.from_list([255]), length)
+        let answer = share.answer(session, [], frame(asked, [said]))
+        assert_eq(bytes.get(answer, 4), some(7))
+      }
+    } else ()
+  }
+  assert_eq(
+    share.answer(session, [], bytes.new()),
+    u32(11) + bytes.from_list([7]) + u16(0) + u32(95),
+  )
+}
+
+// A linear congruential generator: the same run each time.
+local fn next(mut seed: Int, below: Int) -> Int = {
+  seed = int.band(seed * 1103515245 + 12345, 0x7fffffff)
+  seed / 65536 % below
+}
+
+// What each request has: a held name's number, a text, flags, a mode, a
+// place in a file, or names to walk.
+let REQUESTS = [
+  (12, "nf"),
+  (14, "ntfmn"),
+  (16, "nttn"),
+  (20, "nnt"),
+  (22, "n"),
+  (24, "np"),
+  (26, "nfmnnppppp"),
+  (40, "npf"),
+  (72, "ntmn"),
+  (74, "ntnt"),
+  (76, "ntf"),
+  (110, "nnw"),
+  (110, "nnw"),
+  (110, "nnw"),
+  (116, "npf"),
+  (120, "n"),
+  (122, "n")
+]
+
+local fn word(mut seed: Int) -> Bytes = {
+  let words = [
+    "d",
+    "e",
+    "f",
+    "g",
+    "d",
+    "e",
+    "..",
+    ".",
+    "",
+    "canary",
+    "d/e",
+    "../canary"
+  ]
+  text(list.get(words, next(seed, list.len(words))) ?? "")
+}
+
+local fn part(mut seed: Int, kind: String) -> Bytes = match kind {
+  "n" => u32(1 + next(seed, 8)),
+  "t" => word(seed),
+  "f" => u32(next(seed, 2048)),
+  "m" => u32(0o700 + next(seed, 64)),
+  "p" => u64(next(seed, 40)),
+  _ => {
+    let count = next(seed, 4)
+    var all = u16(count)
+    for _ in 0..<count {
+      all = all + word(seed)
+    }
+    all
+  },
+}
+
+test "whatever a guest asks, only its directory changes" {
+  let path = place("random")!
+  fs.mkdir_p(path + "/in/d/e")!
+  fs.write_text(path + "/canary", "untouched")!
+  var session = share.new_session()
+  joined(session, path + "/in", false)!
+  var seed = 7
+  var answered: Map[Int, Int] = [:]
+  for _ in 0..<40000 {
+    let (asked, shape) = list.get(REQUESTS, next(seed, list.len(REQUESTS))) ?? (0, "")
+    var parts: List[Bytes] = []
+    for kind in string.to_list(shape) {
+      list.push(parts, part(seed, kind))
+    }
+    if result.is_ok(ask(session, [], asked, parts)) then {
+      answered[asked] = (map.get(answered, asked) ?? 0) + 1
+    } else ()
+    let start = ask(session, [], 110, [u32(1), u32(1), u16(1), text("..")])
+    if result.is_err(start) then {
+      share.end(session)
+      session = share.new_session()
+      joined(session, path + "/in", false)!
+    } else ()
+  }
+  share.end(session)
+  for (asked, _) in REQUESTS {
+    assert((map.get(answered, asked) ?? 0) > 0, "${asked}: ${map.get(answered, asked) ?? 0}")
+  }
+  assert_eq(list.sort(fs.list_dir(path)!), ["canary", "in"])
+  assert_eq(fs.read_text(path + "/canary")!, "untouched")
+}
