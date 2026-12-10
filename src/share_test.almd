@@ -31,9 +31,23 @@ local fn frame(asked: Int, parts: List[Bytes]) -> Bytes = {
   u32(7 + bytes.len(said)) + bytes.from_list([asked]) + u16(9) + said
 }
 
+@extern(rs, "host", "gh_moved")
+fn gh_moved(reads: Bool, file: Int, offset: Int, count: Int, asked: Bytes) -> Bytes
+
+// The frame the guest gets. Of a write, Almide sees the beginning alone.
+local fn answered(mut server: share.Server, shares: List[share.Share], who: Int, asked: Bytes) -> Bytes = {
+  let seen = if bytes.get(asked, 4) == some(118) then bytes.slice(asked, 0, 23)
+  else asked
+  match share.answer(server, shares, who, seen) {
+    share.Say(said) => said,
+    share.Read { file, offset, count } => gh_moved(true, file, offset, count, asked),
+    share.Write { file, offset } => gh_moved(false, file, offset, 0, asked),
+  }
+}
+
 // What an answer says after its header, or the error number in it.
 local fn ask(mut server: share.Server, shares: List[share.Share], asked: Int, parts: List[Bytes]) -> Result[Bytes, Int] = {
-  let answer = share.answer(server, shares, 1, frame(asked, parts))
+  let answer = answered(server, shares, 1, frame(asked, parts))
   assert_eq(bytes.get_u32_le(answer, 0), some(bytes.len(answer)))
   assert_eq(bytes.get_u16_le(answer, 5), some(9))
   let said = bytes.slice(answer, 7, bytes.len(answer))
@@ -117,12 +131,12 @@ test "a directory is given to the one who knows its name, once" {
   assert_eq(failed(ask(server, [], 104, attach("secret"))), errno.NO_ENTRY)
   assert_eq(failed(ask(server, shares, 104, attach("secret"))), 0)
   assert_eq(walk(server, 1, 2, []), 0)
-  let other = share.answer(server, [], 2, frame(110, [u32(1), u32(3), u16(0)]))
+  let other = answered(server, [], 2, frame(110, [u32(1), u32(3), u16(0)]))
   assert_eq(bytes.get_u32_le(other, 7), some(errno.BAD_FILE))
-  let _ = share.answer(server, shares, 2, frame(104, attach("secret")))
+  let _ = answered(server, shares, 2, frame(104, attach("secret")))
   share.end(server, 1)
   assert_eq(walk(server, 1, 2, []), errno.BAD_FILE)
-  let still = share.answer(server, [], 2, frame(110, [u32(1), u32(3), u16(0)]))
+  let still = answered(server, [], 2, frame(110, [u32(1), u32(3), u16(0)]))
   assert_eq(bytes.get(still, 4), some(111))
   share.end(server, 2)
 }
@@ -270,13 +284,13 @@ test "a frame that is cut short is refused" {
     if asked != 100 and asked != 108 then {
       for length in 0..<40 {
         let said = bytes.repeat(bytes.from_list([255]), length)
-        let answer = share.answer(server, [], 1, frame(asked, [said]))
+        let answer = answered(server, [], 1, frame(asked, [said]))
         assert_eq(bytes.get(answer, 4), some(7))
       }
     } else ()
   }
   assert_eq(
-    share.answer(server, [], 1, bytes.new()),
+    answered(server, [], 1, bytes.new()),
     u32(11) + bytes.from_list([7]) + u16(0) + u32(95),
   )
 }

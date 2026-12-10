@@ -40,7 +40,7 @@ pub fn gh_start(_nothing: i64) -> i64 {
 }
 
 /// Waits for what a guest asks next: the connection's number (8 bytes) and
-/// its frame, which is empty when the connection ended. The number is 0 when
+/// its frame, without the data of a write, or nothing when it ended. The number is 0 when
 /// the command ended, and its exit code (8 bytes) follows.
 pub fn gh_next(_nothing: i64) -> Vec<u8> {
     shares::next()
@@ -57,7 +57,35 @@ pub fn gh_taken(share: i64) -> i64 {
 }
 
 pub fn gh_answer(connection: i64, frame: &[u8]) -> i64 {
-    shares::answer(connection, frame)
+    shares::answer(connection, shares::Answer::Say(frame.to_vec()))
+}
+
+pub fn gh_read(connection: i64, file: i64, offset: i64, count: i64) -> i64 {
+    let answer = shares::Answer::Read {
+        file,
+        offset,
+        count,
+    };
+    shares::answer(connection, answer)
+}
+
+pub fn gh_write(connection: i64, file: i64, offset: i64) -> i64 {
+    shares::answer(connection, shares::Answer::Write { file, offset })
+}
+
+/// What the guest gets when Almide says to read a file, or to write one, for
+/// src/share_test.almd.
+pub fn gh_moved(reads: bool, file: i64, offset: i64, count: i64, asked: &[u8]) -> Vec<u8> {
+    let answer = if reads {
+        shares::Answer::Read {
+            file,
+            offset,
+            count,
+        }
+    } else {
+        shares::Answer::Write { file, offset }
+    };
+    shares::carry_out(answer, asked)
 }
 
 pub fn gh_exit(code: i64) -> i64 {

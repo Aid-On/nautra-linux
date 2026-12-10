@@ -17,6 +17,12 @@ fn gh_shares(nothing: Int) -> String
 @extern(rs, "host", "gh_taken")
 fn gh_taken(share: Int) -> Int
 
+@extern(rs, "host", "gh_read")
+fn gh_read(connection: Int, file: Int, offset: Int, count: Int) -> Int
+
+@extern(rs, "host", "gh_write")
+fn gh_write(connection: Int, file: Int, offset: Int) -> Int
+
 @extern(rs, "host", "gh_answer")
 fn gh_answer(connection: Int, frame: Bytes) -> Int
 
@@ -55,7 +61,11 @@ effect fn main() -> Unit = {
           none => (),
         }
       } else ()
-      let _ = gh_answer(who, answer)
+      let _ = match answer {
+        share.Say(said) => gh_answer(who, said),
+        share.Read { file, offset, count } => gh_read(who, file, offset, count),
+        share.Write { file, offset } => gh_write(who, file, offset),
+      }
     }
   }
   let _ = gh_exit(code ?? 1)

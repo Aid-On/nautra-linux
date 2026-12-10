@@ -263,20 +263,25 @@ pub fn sf_close(number: i64) -> i64 {
     i64::from(FILES.lock().unwrap().remove(&number).is_some())
 }
 
-pub fn sf_read(number: i64, offset: i64, count: i64) -> Vec<u8> {
-    bytes(file(number).and_then(|file| {
-        let mut data = vec![0; count.clamp(0, 1 << 20) as usize];
-        let read = file.read_at(&mut data, offset as u64)?;
-        data.truncate(read);
-        Ok(data)
-    }))
+/// Adds up to `count` bytes of a file after what `answer` holds, or gives
+/// the error's number. The host program calls this, and not Almide.
+pub fn read_into(answer: &mut Vec<u8>, number: i64, offset: i64, count: i64) -> Result<(), i64> {
+    let from = answer.len();
+    let read = file(number).and_then(|file| {
+        answer.resize(from + count.clamp(0, 1 << 20) as usize, 0);
+        file.read_at(&mut answer[from..], offset as u64)
+    });
+    answer.truncate(from + read.as_ref().copied().unwrap_or_default());
+    read.map(drop).map_err(|error| errno(&error))
 }
 
-pub fn sf_write(number: i64, offset: i64, frame: &[u8], from: i64) -> i64 {
-    told(file(number).and_then(|file| {
-        let data = frame.get(from as usize..).unwrap_or_default();
-        file.write_at(data, offset as u64).map(|count| count as i64)
-    }))
+/// Writes to a file, and gives how much or the error's number. The host
+/// program calls this, and not Almide.
+pub fn write_from(data: &[u8], number: i64, offset: i64) -> Result<u32, i64> {
+    file(number)
+        .and_then(|file| file.write_at(data, offset as u64))
+        .map(|count| count as u32)
+        .map_err(|error| errno(&error))
 }
 
 pub fn sf_sync(number: i64) -> i64 {

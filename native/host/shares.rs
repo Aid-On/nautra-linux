@@ -1,6 +1,7 @@
 //! Carries what guests ask of shared directories to Almide, and the answers
-//! back (src/main.almd). Here are only the connections: how many, how long
-//! each may take, and how large a frame is.
+//! back (src/main.almd). Here are the connections: how many, how long each may
+//! take, and how large a frame is. What is read from a file or written to one
+//! stays here, on the connection's own thread; Almide says only where.
 
 use crate::host::kwtty::{exec_subprocess, ExecOptions};
 use crate::host::limits::Workers;
@@ -25,6 +26,14 @@ const TO_ASK_AGAIN: Duration = Duration::from_secs(3600);
 const HEADER: usize = 7;
 const MOST_FRAME: usize = 131_072;
 const ANSWERED_ATTACH: u8 = 105;
+const WRITE: u8 = 118;
+const WRITE_HEADER: usize = 23;
+
+pub(super) enum Answer {
+    Say(Vec<u8>),
+    Read { file: i64, offset: i64, count: i64 },
+    Write { file: i64, offset: i64 },
+}
 
 struct Share {
     number: i64,
@@ -38,7 +47,7 @@ static EVENTS: LazyLock<(Sender<Event>, Mutex<Receiver<Event>>)> = LazyLock::new
     let (sender, receiver) = mpsc::channel();
     (sender, Mutex::new(receiver))
 });
-static ANSWERS: LazyLock<Mutex<HashMap<i64, Sender<Vec<u8>>>>> = LazyLock::new(Mutex::default);
+static ANSWERS: LazyLock<Mutex<HashMap<i64, Sender<Answer>>>> = LazyLock::new(Mutex::default);
 static SHARES: LazyLock<Mutex<Vec<Share>>> = LazyLock::new(Mutex::default);
 static NEXT: AtomicI64 = AtomicI64::new(1);
 
@@ -73,12 +82,50 @@ pub(super) fn taken(number: i64) -> i64 {
     0
 }
 
-pub(super) fn answer(connection: i64, frame: &[u8]) -> i64 {
+pub(super) fn answer(connection: i64, answer: Answer) -> i64 {
     let answers = ANSWERS.lock().unwrap();
-    let sent = answers
-        .get(&connection)
-        .map(|answer| answer.send(frame.to_vec()));
+    let sent = answers.get(&connection).map(|to| to.send(answer));
     i64::from(matches!(sent, Some(Ok(()))))
+}
+
+/// The frame that answers `asked`, after the file is read or written.
+pub(super) fn carry_out(answer: Answer, asked: &[u8]) -> Vec<u8> {
+    let begin = |kind: u8, capacity: usize| {
+        let mut frame = Vec::with_capacity(capacity);
+        frame.extend([0, 0, 0, 0, kind, asked[5], asked[6], 0, 0, 0, 0]);
+        frame
+    };
+    let moved = match answer {
+        Answer::Say(frame) => return frame,
+        Answer::Read {
+            file,
+            offset,
+            count,
+        } => {
+            let mut frame = begin(117, 11 + count as usize);
+            share_files::read_into(&mut frame, file, offset, count).map(|()| {
+                let count = (frame.len() - 11) as u32;
+                frame[7..11].copy_from_slice(&count.to_le_bytes());
+                frame
+            })
+        }
+        Answer::Write { file, offset } => {
+            let data = asked.get(WRITE_HEADER..).unwrap_or_default();
+            share_files::write_from(data, file, offset).map(|count| {
+                let mut frame = begin(119, 11);
+                frame[7..11].copy_from_slice(&count.to_le_bytes());
+                frame
+            })
+        }
+    };
+    let mut frame = moved.unwrap_or_else(|failed| {
+        let mut frame = begin(7, 11);
+        frame[7..11].copy_from_slice(&(failed as u32).to_le_bytes());
+        frame
+    });
+    let size = frame.len() as u32;
+    frame[..4].copy_from_slice(&size.to_le_bytes());
+    frame
 }
 
 /// The guest's side of every shared directory.
@@ -125,10 +172,16 @@ impl Guest {
                 break;
             };
             let attaches = frame[4] + 1 == ANSWERED_ATTACH;
-            if EVENTS.0.send((number, frame)).is_err() {
+            let told = if frame[4] == WRITE {
+                frame.len().min(WRITE_HEADER)
+            } else {
+                frame.len()
+            };
+            if EVENTS.0.send((number, frame[..told].to_vec())).is_err() {
                 break;
             }
             let Ok(answer) = answers.recv() else { break };
+            let answer = carry_out(answer, &frame);
             let attached = answer.get(4) == Some(&ANSWERED_ATTACH);
             let refused = attaches && !attached && unattached.is_some();
             if attached {

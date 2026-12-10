@@ -15,6 +15,11 @@ publish = false
 name = "nautra_linux"
 path = "tests/native/lib.rs"
 
+# The tests that need hegeltest, which the program Almide builds does not have.
+[features]
+default = ["properties"]
+properties = []
+
 [dependencies]
 cap-fs-ext = "=4.0.3"
 cap-std = "4.0.3"

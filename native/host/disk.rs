@@ -557,6 +557,7 @@ mod tests {
             .is_err());
     }
 
+    #[cfg(feature = "properties")]
     mod properties {
         use super::*;
         use hegel::{generators as gs, TestCase};

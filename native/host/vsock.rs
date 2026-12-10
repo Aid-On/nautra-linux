@@ -969,6 +969,7 @@ mod tests {
         host.shutdown();
     }
 
+    #[cfg(feature = "properties")]
     mod properties {
         use super::*;
         use hegel::{generators as gs, TestCase};
