@@ -361,10 +361,6 @@ fn deserialize_cow_entries<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_map(EntriesVisitor)
 }
 
-const ARCHIVE_WORKSPACE_BLOCK_LIMIT: usize = 2 * WORKSPACE_BLOCK_LIMIT;
-const MAX_WORKSPACES: usize = 64;
-const ARCHIVE_WORKSPACE_METADATA_LIMIT: usize = 4 * MAX_ENTRIES;
-
 struct CowStat {
     qtype: u8,
     fmt: u32,

@@ -18,14 +18,14 @@ use crate::sandbox::{
 use crate::vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
 use crate::vsock::VsockHost;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wasmtime::error::Context;
 use wasmtime::{
@@ -96,7 +96,6 @@ fn guest_range(memory: usize, addr: u64, len: u64, limit: usize) -> Option<Range
 
 // Host IRQ bits (matching unkernel core.mjs)
 const IRQ_CONSOLE_BIT: u32 = 1 << 1;
-const IRQ_NET_BIT: u32 = 1 << 2;
 const IRQ_VSOCK_BIT: u32 = 1 << 6;
 const IRQ_SNAPSHOT_BIT: u32 = 1 << 8;
 const IRQ_DROP_CACHES_BIT: u32 = 1 << 11;
@@ -2359,7 +2358,6 @@ pub struct Vm {
     monitor: Arc<Monitor>,
     vmi: Arc<VmiTracker>,
     boot_config: VmConfig,
-    has_data_disk: bool,
     sandbox_status: SandboxStatus,
     timings: BootTimings,
 }
@@ -2391,7 +2389,7 @@ impl Vm {
         Self::boot_internal(cfg, Some(snap))
     }
 
-    fn boot_internal(mut cfg: VmConfig, ram_restore: Option<&RamSnapshot>) -> Result<Self> {
+    fn boot_internal(cfg: VmConfig, ram_restore: Option<&RamSnapshot>) -> Result<Self> {
         let t_total = Instant::now();
         if !(1..=MAX_VCPUS).contains(&cfg.cpus) {
             bail!("cpus {} out of supported range (1..={MAX_VCPUS})", cfg.cpus);
@@ -2417,14 +2415,12 @@ impl Vm {
         if let Some((path, file)) = &artifacts.distro_disk {
             disks.push(BlockDevice::from_readonly_file(path, file.clone())?);
         }
-        let mut has_data_disk = false;
         if let Some(disk_snap) = &cfg.data_disk_snapshot_state {
             let mut disk = BlockDevice::from_snapshot(disk_snap)?;
             disk.read_only = cfg.data_disk_ro;
             disks.push(disk);
             boot_config.data_disk = Some(disk_snap.base_path.clone());
             boot_config.data_disk_snapshot = true;
-            has_data_disk = true;
         } else if let Some(data_path) = &cfg.data_disk {
             if !data_path.exists() {
                 if cfg.data_disk_ro {
@@ -2440,7 +2436,6 @@ impl Vm {
                 cfg.data_disk_ro,
                 cfg.data_disk_snapshot,
             )?);
-            has_data_disk = true;
         }
 
         // Ensure mounted host directories exist before Landlock locks down filesystem opens
@@ -2846,7 +2841,6 @@ impl Vm {
             monitor,
             vmi,
             boot_config,
-            has_data_disk,
             sandbox_status,
             timings,
         })
