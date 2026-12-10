@@ -23,6 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wasmtime::{Result, bail, format_err};
 
 mod cow_file;
+mod fids;
 use crate::oci::metadata::{ImageMetadata, LINK_MODE};
 use cow_file::{CowFile, WORKSPACE_BLOCK_LIMIT, WORKSPACE_DATA_LIMIT};
 
@@ -101,6 +102,7 @@ const EEXIST: u32 = 17;
 const ENOTDIR: u32 = 20;
 const EISDIR: u32 = 21;
 const EINVAL: u32 = 22;
+const ENFILE: u32 = 23;
 const EFBIG: u32 = 27;
 const ENOSPC: u32 = 28;
 const EROFS: u32 = 30;
@@ -1838,7 +1840,7 @@ impl P9Server {
             open_files: self.open_files.clone(),
             msize: DEFAULT_MSIZE,
             export: None,
-            fids: HashMap::new(),
+            fids: fids::Fids::default(),
             monitor: self.monitor.clone(),
         };
 
@@ -1944,7 +1946,7 @@ struct P9ConnSession {
     open_files: Arc<Workers>,
     msize: u32,
     export: Option<Arc<ExportSpec>>,
-    fids: HashMap<u32, FidState>,
+    fids: fids::Fids,
     monitor: Option<Arc<Monitor>>,
 }
 
@@ -1961,8 +1963,8 @@ impl P9ConnSession {
         if rel_path.as_os_str().is_empty() {
             return;
         }
-        for state in self.fids.values_mut() {
-            if state.rel_path.starts_with(rel_path) {
+        for fid in self.fids.under(rel_path) {
+            if let Some(state) = self.fids.get_mut(&fid) {
                 state.invalidated = true;
                 state.is_dir = false;
                 state.cow_open = false;
@@ -2143,7 +2145,7 @@ impl P9ConnSession {
         }
         if mtype == TATTACH {
             let fid = r.u32()?;
-            if self.fids.len() >= 512 || self.fids.contains_key(&fid) {
+            if self.fids.contains_key(&fid) || !self.fids.has_room(Path::new("")) {
                 return Err(ENOSPC);
             }
             let _afid = r.u32()?;
@@ -2243,10 +2245,7 @@ impl P9ConnSession {
                 let fid = r.u32()?;
                 let newfid = r.u32()?;
                 let nwname = r.u16()? as usize;
-                if nwname > 16
-                    || (fid != newfid
-                        && (self.fids.len() >= 512 || self.fids.contains_key(&newfid)))
-                {
+                if nwname > 16 || (fid != newfid && self.fids.contains_key(&newfid)) {
                     return Err(EINVAL);
                 }
                 let base = self.get_valid_fid(fid)?;
@@ -2316,6 +2315,9 @@ impl P9ConnSession {
                 }
 
                 if qids.len() == nwname {
+                    if fid != newfid && !self.fids.has_room(&cur_rel) {
+                        return Err(ENFILE);
+                    }
                     self.fids.insert(
                         newfid,
                         FidState {
@@ -2583,8 +2585,8 @@ impl P9ConnSession {
                         g.stat_entry(&exp.root, &new_rel)?
                     };
                     self.audit_fs(&exp, "create", &new_rel, None, None, "allow");
+                    self.fids.move_to(fid, new_rel);
                     let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
-                    f.rel_path = new_rel;
                     f.is_dir = false;
                     f.file = None;
                     f.cow_open = true;
@@ -2621,8 +2623,8 @@ impl P9ConnSession {
 
                 self.audit_fs(&exp, "create", &new_rel, None, None, "allow");
                 let qid_rel = new_rel.clone();
+                self.fids.move_to(fid, new_rel);
                 let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
-                f.rel_path = new_rel;
                 f.is_dir = false;
                 f.file = Some(file);
                 f.cow_open = false;
@@ -2870,14 +2872,17 @@ impl P9ConnSession {
                     if from_is_dir {
                         self.invalidate_fids_under(&from_rel);
                     } else {
-                        for f in self.fids.values_mut() {
-                            if !f.invalidated
-                                && let Ok(rest) = f.rel_path.strip_prefix(&from_rel)
-                            {
-                                f.rel_path = to_rel.join(rest);
-                                f.dir_entries = None;
-                                f.write_approved = false;
-                            }
+                        for fid in self.fids.under(&from_rel) {
+                            let Some(f) = self.fids.get_mut(&fid).filter(|f| !f.invalidated) else {
+                                continue;
+                            };
+                            f.dir_entries = None;
+                            f.write_approved = false;
+                            let Ok(rest) = f.rel_path.strip_prefix(&from_rel) else {
+                                continue;
+                            };
+                            let moved = to_rel.join(rest);
+                            self.fids.move_to(fid, moved);
                         }
                     }
                 }
@@ -3063,11 +3068,7 @@ impl P9ConnSession {
                 let fid = r.u32()?;
                 let offset = r.u64()? as usize;
                 let count = r.u32()? as usize;
-                for (other, state) in &mut self.fids {
-                    if *other != fid {
-                        state.dir_entries = None;
-                    }
-                }
+                self.fids.list_only(fid);
                 let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
                 if f.invalidated {
                     return Err(ENOENT);
@@ -4089,7 +4090,7 @@ mod tests {
             open_files: Arc::default(),
             msize: DEFAULT_MSIZE,
             export: None,
-            fids: HashMap::new(),
+            fids: fids::Fids::default(),
             monitor,
         }
     }

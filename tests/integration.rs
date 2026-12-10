@@ -153,6 +153,45 @@ fn fake_root_and_airgap_isolation() {
 }
 
 #[test]
+fn a_mounted_directory_may_have_thousands_of_files() {
+    let dir = TempDir::new().unwrap();
+    for at in 0..5000 {
+        let sub = dir.path().join(format!("d{}", at % 50));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(format!("f{at}")), format!("{at}\n")).unwrap();
+    }
+    for cow in [false, true] {
+        let mut cfg = test_vm_config();
+        cfg.mounts.push(MountSpec {
+            host_path: dir.path().to_path_buf(),
+            guest_path: "/work".into(),
+            read_only: !cow,
+            copy_on_write: cow,
+        });
+        let vm = Vm::boot(cfg).expect("boot VM");
+        let read = vm
+            .exec(&ExecOptions::shell(
+                "cat /work/*/* | awk '{n++; s+=$1} END {print n, s}'; cat /work/d0/f0; ls /work | wc -l",
+            ))
+            .expect("read every file");
+        assert_eq!(
+            read.stdout_lossy(),
+            "5000 12497500\n0\n50\n",
+            "{}",
+            read.stderr_lossy()
+        );
+        if cow {
+            let removed = vm
+                .exec(&ExecOptions::shell("rm -r /work/d1 && ls /work | wc -l"))
+                .expect("remove a directory");
+            assert_eq!(removed.stdout_lossy(), "49\n", "{}", removed.stderr_lossy());
+        }
+        vm.shutdown();
+    }
+    assert!(dir.path().join("d1/f1").exists());
+}
+
+#[test]
 fn mount_9p_rw_ro_and_escape_prevention() {
     let outer = TempDir::new().expect("outer tempdir");
     let secret_file = outer.path().join("host_secret.txt");
