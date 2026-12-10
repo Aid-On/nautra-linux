@@ -956,9 +956,7 @@ fn check_ram_snapshot_roundtrip(cpus: u32) {
 
     let loaded = unkernel_rs::RamSnapshot::load(&snap_path).expect("load .ukram");
     let t_res = std::time::Instant::now();
-    let restored = loaded
-        .restore(None)
-        .expect("restore VM via kw_resume");
+    let restored = loaded.restore(None).expect("restore VM via kw_resume");
     let restore_ms = t_res.elapsed().as_millis();
     let r = restored
         .exec(&ExecOptions::shell("nproc && cat /tmp/ram_state.txt"))
