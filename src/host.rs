@@ -12,26 +12,20 @@ use crate::kwtty::{
     ExecOptions, ExecResult, exec_subprocess, run_interactive_pty, run_stdio_pipes,
 };
 use crate::monitor::{ApprovalDecision, ApprovalRequest, Monitor, MonitorConfig, PauseController};
-use crate::net::{
-    GUEST_IP, GUEST_MAC_DEFAULT, NetConfig, NetDevice, NetStack, NetStackDevice,
-    bind_port_forwards, load_host_resolvers,
-};
 use crate::sandbox::{
     SandboxPathGrant, SandboxStatus, apply_landlock, fill_random, init_rss_handle, peak_rss_mib,
 };
-use crate::snapshot::SnapshotArchive;
-use crate::tls_inspect::{MitmCa, VmiTlsContext};
 use crate::vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
 use crate::vsock::VsockHost;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wasmtime::error::Context;
 use wasmtime::{
@@ -102,7 +96,6 @@ fn guest_range(memory: usize, addr: u64, len: u64, limit: usize) -> Option<Range
 
 // Host IRQ bits (matching unkernel core.mjs)
 const IRQ_CONSOLE_BIT: u32 = 1 << 1;
-const IRQ_NET_BIT: u32 = 1 << 2;
 const IRQ_VSOCK_BIT: u32 = 1 << 6;
 const IRQ_SNAPSHOT_BIT: u32 = 1 << 8;
 const IRQ_DROP_CACHES_BIT: u32 = 1 << 11;
@@ -168,10 +161,6 @@ pub struct VmConfig {
     pub cpus: u32,
     pub distro: Option<String>,
     pub distro_file: Option<PathBuf>,
-    /// Optional OCI/Docker image reference (e.g. `"alpine:3.21"`, `"python:3.13-alpine"`).
-    /// Pulled over HTTPS without Docker, cached locally, mounted `:cow` at `/mnt/oci`, and
-    /// used as the chroot rootfs for `vm.exec()`.
-    pub image: Option<String>,
     pub bundle_file: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub unkernel_version: String,
@@ -192,8 +181,6 @@ pub struct VmConfig {
     pub data_disk_snapshot_state: Option<DiskSnapshot>,
     /// Optional pre-populated [`WorkspaceSnapshot`] overlays seeded onto matching `:cow` mounts.
     pub workspace_snapshots: Vec<WorkspaceSnapshot>,
-    /// Opt-in outbound user-space networking (air-gapped by default).
-    pub net: NetConfig,
     /// Host-side audit telemetry, interactive approval gates, and freeze-on-ask policy.
     pub monitor: MonitorConfig,
     pub vm_timeout: Option<Duration>,
@@ -215,7 +202,6 @@ impl Default for VmConfig {
             cpus: default_cpus(),
             distro: Some("alpine".to_string()),
             distro_file: None,
-            image: None,
             bundle_file: None,
             cache_dir: None,
             unkernel_version: DEFAULT_UNKERNEL_VERSION.to_string(),
@@ -229,7 +215,6 @@ impl Default for VmConfig {
             data_disk_snapshot: false,
             data_disk_snapshot_state: None,
             workspace_snapshots: Vec::new(),
-            net: NetConfig::default(),
             monitor: MonitorConfig::default(),
             vm_timeout: None,
             time_warp: false,
@@ -238,319 +223,6 @@ impl Default for VmConfig {
             forward_console: false,
             tcp_console: None,
         }
-    }
-}
-
-/// Forkable Tier-A snapshot of a VM's persistent ext4 disk overlay and all `:cow` 9P workspaces.
-///
-/// Cloning a `VmSnapshot` is an in-memory copy of dirty 4 KiB disk blocks and staged workspace
-/// entries. Calling [`VmSnapshot::boot_branch`] (or [`Vm::branch_from_snapshot`]) launches an
-/// independent Linux VM from that exact filesystem state without mutating the parent VM, the host
-/// disk image, or any host workspace directory.
-#[derive(Clone)]
-pub struct VmSnapshot {
-    base_config: VmConfig,
-    pub disk: Option<DiskSnapshot>,
-    pub workspaces: Vec<WorkspaceSnapshot>,
-}
-
-impl std::fmt::Debug for VmSnapshot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VmSnapshot")
-            .field("disk", &self.disk)
-            .field("workspaces", &self.workspaces)
-            .finish()
-    }
-}
-
-const SNAPSHOT_MAGIC: &[u8; 6] = b"UKSP1\0";
-
-#[derive(Serialize, serde::Deserialize)]
-struct PortableVmSnapshot {
-    memory_mib: u32,
-    #[serde(default = "default_cpus")]
-    cpus: u32,
-    #[serde(skip_deserializing)]
-    distro: Option<String>,
-    #[serde(skip_deserializing)]
-    image: Option<String>,
-    #[serde(skip_deserializing)]
-    distro_file: Option<PathBuf>,
-    #[serde(skip_deserializing)]
-    bundle_file: Option<PathBuf>,
-    #[serde(skip_deserializing)]
-    unkernel_version: String,
-    #[serde(skip_deserializing)]
-    mounts: Vec<MountSpec>,
-    #[serde(skip_deserializing)]
-    data_disk: Option<PathBuf>,
-    #[serde(skip_deserializing)]
-    data_disk_ro: bool,
-    #[serde(skip_deserializing)]
-    data_disk_snapshot: bool,
-    disk: Option<DiskSnapshot>,
-    #[serde(
-        serialize_with = "crate::fs9p::serialize_workspace_snapshots",
-        deserialize_with = "crate::fs9p::deserialize_workspace_snapshots"
-    )]
-    workspaces: Vec<WorkspaceSnapshot>,
-    #[serde(default)]
-    policy: PortableVmPolicy,
-}
-
-#[derive(Default, Serialize, serde::Deserialize)]
-#[serde(default)]
-struct PortableVmPolicy {
-    offline: bool,
-    no_disk_cache: bool,
-    #[serde(skip_deserializing)]
-    sandbox: bool,
-    #[serde(skip_deserializing)]
-    require_sandbox: bool,
-    vm_timeout: Option<Duration>,
-    #[serde(skip_deserializing)]
-    net: NetConfig,
-    #[serde(skip_deserializing)]
-    monitor: MonitorConfig,
-}
-
-impl VmSnapshot {
-    /// Return the snapshot's base network configuration.
-    pub fn base_net_config(&self) -> &NetConfig {
-        &self.base_config.net
-    }
-
-    /// Return the snapshot's base monitor configuration.
-    pub fn base_monitor_config(&self) -> &MonitorConfig {
-        &self.base_config.monitor
-    }
-
-    /// Boot an independent branch VM from this snapshot, optionally overriding network or
-    /// host monitoring/approval policies (e.g., to compare agent behavior when a sensitive read
-    /// or outbound domain is allowed vs. blocked).
-    pub fn boot_branch(
-        &self,
-        net: Option<NetConfig>,
-        monitor: Option<MonitorConfig>,
-    ) -> Result<Vm> {
-        Vm::branch_from_snapshot(self, net, monitor)
-    }
-
-    fn runtime_branch_config(&self, local: &VmConfig) -> Result<VmConfig> {
-        let mut cfg = local.clone();
-        cfg.memory_mib = cfg.memory_mib.min(self.base_config.memory_mib);
-        cfg.cpus = cfg.cpus.min(self.base_config.cpus);
-        cfg.offline |= self.base_config.offline;
-        cfg.no_disk_cache |= self.base_config.no_disk_cache;
-        cfg.vm_timeout = cfg
-            .vm_timeout
-            .into_iter()
-            .chain(self.base_config.vm_timeout)
-            .min();
-
-        cfg.data_disk = None;
-        cfg.data_disk_snapshot_state = self
-            .disk
-            .as_ref()
-            .map(|disk| disk.with_runtime_backing(local.data_disk.as_deref()))
-            .transpose()?;
-
-        cfg.workspace_snapshots.clear();
-        let mut seen = HashSet::new();
-        for workspace in &self.workspaces {
-            let guest_path = workspace.guest_path.trim_end_matches('/');
-            if !seen.insert(guest_path) {
-                bail!("duplicate snapshot workspace {guest_path:?}");
-            }
-            let mut candidates = cfg
-                .mounts
-                .iter()
-                .filter(|mount| mount.guest_path.trim_end_matches('/') == guest_path);
-            if guest_path == "/mnt/oci"
-                && cfg.image.is_some()
-                && candidates.clone().next().is_none()
-            {
-                let mut workspace = workspace.clone();
-                workspace.host_root.clear();
-                cfg.workspace_snapshots.push(workspace);
-                continue;
-            }
-            let mount = candidates
-                .next()
-                .filter(|mount| mount.copy_on_write && !mount.read_only)
-                .ok_or_else(|| {
-                    format_err!("snapshot workspace {guest_path:?} needs a configured :cow mount")
-                })?;
-            if candidates.next().is_some() {
-                bail!("multiple mounts configured for snapshot workspace {guest_path:?}");
-            }
-            let mut workspace = workspace.clone();
-            workspace.host_root.clone_from(&mount.host_path);
-            workspace.guest_path.clone_from(&mount.guest_path);
-            cfg.workspace_snapshots.push(workspace);
-        }
-        Ok(cfg)
-    }
-
-    fn branch_config(&self) -> VmConfig {
-        let mut cfg = self.base_config.clone();
-        if let Some(disk) = &self.disk {
-            cfg.data_disk = Some(disk.base_path.clone());
-            cfg.data_disk_snapshot = true;
-            cfg.data_disk_snapshot_state = Some(disk.clone());
-        }
-        cfg.workspace_snapshots.clone_from(&self.workspaces);
-        for workspace in &self.workspaces {
-            let guest_path = workspace.guest_path.trim_end_matches('/');
-            if let Some(mount) = cfg
-                .mounts
-                .iter_mut()
-                .find(|mount| mount.guest_path.trim_end_matches('/') == guest_path)
-            {
-                mount.copy_on_write = true;
-                mount.read_only = false;
-            } else if !(guest_path == "/mnt/oci" && cfg.image.is_some()) {
-                cfg.mounts.push(MountSpec {
-                    host_path: workspace.host_root.clone(),
-                    guest_path: workspace.guest_path.clone(),
-                    read_only: false,
-                    copy_on_write: true,
-                });
-            }
-        }
-        cfg
-    }
-
-    /// Create a pre-warmed [`VmPool`] of `size` ready-to-exec branch VMs from this snapshot.
-    ///
-    /// Calling [`VmPool::acquire`] hands out a warm Linux micro-VM in sub-millisecond time while
-    /// a background replenisher boots replacement branches asynchronously.
-    pub fn warm_pool(
-        &self,
-        size: usize,
-        net: Option<NetConfig>,
-        monitor: Option<MonitorConfig>,
-    ) -> Result<VmPool> {
-        VmPool::new(self.clone(), size, net, monitor)
-    }
-
-    /// Return a cloned snapshot with `time_warp` overridden for subsequent `boot_branch()` calls.
-    pub fn with_time_warp(&self, enabled: bool) -> Self {
-        let mut copy = self.clone();
-        copy.base_config.time_warp = enabled;
-        copy
-    }
-
-    /// Save this snapshot to a portable gzip-compressed `.uksnap` file on disk so it can be
-    /// reloaded and branched in a later process or shared across machines.
-    /// The archive embeds the captured data disk as sparse blocks.
-    /// A process loading the archive supplies the host resources and permissions for its branch.
-    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let mut out = tempfile::NamedTempFile::new_in(parent)?;
-        self.write_archive(&mut out)?;
-        out.persist(path)?;
-        Ok(())
-    }
-
-    pub(crate) fn write_archive(&self, out: &mut impl Write) -> Result<()> {
-        use flate2::{Compression, write::GzEncoder};
-        let portable = PortableVmSnapshot {
-            memory_mib: self.base_config.memory_mib,
-            cpus: self.base_config.cpus,
-            distro: self.base_config.distro.clone(),
-            image: self.base_config.image.clone(),
-            distro_file: self.base_config.distro_file.clone(),
-            bundle_file: self.base_config.bundle_file.clone(),
-            unkernel_version: self.base_config.unkernel_version.clone(),
-            mounts: self.base_config.mounts.clone(),
-            data_disk: self.base_config.data_disk.clone(),
-            data_disk_ro: self.base_config.data_disk_ro,
-            data_disk_snapshot: self.base_config.data_disk_snapshot,
-            disk: self.disk.clone(),
-            workspaces: self.workspaces.clone(),
-            policy: PortableVmPolicy {
-                offline: self.base_config.offline,
-                no_disk_cache: self.base_config.no_disk_cache,
-                sandbox: self.base_config.sandbox,
-                require_sandbox: self.base_config.require_sandbox,
-                vm_timeout: self.base_config.vm_timeout,
-                net: self.base_config.net.clone(),
-                monitor: self.base_config.monitor.clone(),
-            },
-        };
-        out.write_all(SNAPSHOT_MAGIC)?;
-        let mut enc = GzEncoder::new(out, Compression::fast());
-        serde_json::to_writer(SnapshotArchive::new(&mut enc), &portable)?;
-        enc.finish()?;
-        Ok(())
-    }
-
-    /// Load a portable `.uksnap` file previously created by [`VmSnapshot::save`].
-    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let mut snapshot = Self::read_archive(std::fs::File::open(path)?)?;
-        let defaults = VmConfig::default();
-        snapshot.base_config.memory_mib = snapshot.base_config.memory_mib.min(defaults.memory_mib);
-        snapshot.base_config.cpus = snapshot.base_config.cpus.min(defaults.cpus);
-        snapshot.base_config.offline = true;
-        Ok(snapshot)
-    }
-
-    /// Bind an imported snapshot to this process's mounts, artifacts and policy.
-    pub fn load_with_config(path: impl AsRef<std::path::Path>, local: &VmConfig) -> Result<Self> {
-        let mut snapshot = Self::read_archive(std::fs::File::open(path)?)?;
-        let mut config = snapshot.runtime_branch_config(local)?;
-        snapshot.workspaces = std::mem::take(&mut config.workspace_snapshots);
-        for workspace in &mut snapshot.workspaces {
-            workspace.bind_local_root()?;
-        }
-        snapshot.disk = config.data_disk_snapshot_state.take();
-        snapshot.base_config = config;
-        Ok(snapshot)
-    }
-
-    pub(crate) fn read_archive(mut file: std::fs::File) -> Result<Self> {
-        use flate2::read::GzDecoder;
-        use std::io::Read;
-
-        let mut header = [0; SNAPSHOT_MAGIC.len()];
-        if file.read_exact(&mut header).is_err() || &header != SNAPSHOT_MAGIC {
-            bail!("invalid snapshot file (missing UKSP1 magic header)");
-        }
-        let mut dec = GzDecoder::new(std::io::BufReader::new(file).take(1 << 20));
-        if dec.header().is_none() {
-            bail!("invalid or oversized gzip snapshot header");
-        }
-        dec.get_mut().set_limit(u64::MAX);
-        let json = std::io::BufReader::new(SnapshotArchive::new(dec));
-        let portable: PortableVmSnapshot = serde_json::from_reader(json)?;
-        let base_config = VmConfig {
-            memory_mib: portable.memory_mib,
-            cpus: portable.cpus,
-            offline: portable.policy.offline,
-            no_disk_cache: portable.policy.no_disk_cache,
-            sandbox: portable.policy.sandbox,
-            require_sandbox: portable.policy.require_sandbox,
-            vm_timeout: portable.policy.vm_timeout,
-            // Host I/O, network access, logs and approvals are local authorities.
-            net: NetConfig::default(),
-            monitor: MonitorConfig::default(),
-            ..VmConfig::default()
-        };
-        Ok(Self {
-            base_config,
-            disk: portable.disk,
-            workspaces: portable.workspaces,
-        })
     }
 }
 
@@ -648,8 +320,8 @@ impl RamSnapshot {
     }
 
     /// Restore a live Linux VM from this RAM checkpoint via `kw_resume` (skips kernel boot).
-    pub fn restore(&self, net: Option<NetConfig>, monitor: Option<MonitorConfig>) -> Result<Vm> {
-        Vm::restore_ram_snapshot(self, net, monitor)
+    pub fn restore(&self, monitor: Option<MonitorConfig>) -> Result<Vm> {
+        Vm::restore_ram_snapshot(self, monitor)
     }
 
     /// Save this live-RAM checkpoint to a gzip-compressed `.ukram` file on disk.
@@ -942,7 +614,6 @@ struct VmState {
 
     // Subsystems
     vsock: Mutex<Option<Arc<VsockHost>>>,
-    net: Mutex<Option<Arc<dyn NetDevice>>>,
     pause: Arc<PauseController>,
     monitor: Arc<Monitor>,
     vmi: Arc<VmiTracker>,
@@ -1202,9 +873,6 @@ impl VmState {
             self.monitor.shutdown();
             if let Some(vsock) = self.vsock.lock().unwrap().as_ref() {
                 vsock.shutdown();
-            }
-            if let Some(net) = self.net.lock().unwrap().as_ref() {
-                net.shutdown();
             }
             self.engine.increment_epoch();
             for cpu in &self.cpus {
@@ -1873,75 +1541,18 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
     )?;
     linker.func_wrap("unkernel", "wasm_driver_shm_detach", |_: i32| {})?;
 
-    // 6b. Opt-in user-space NAT networking (air-gapped when cfg.net.enabled == false)
-    linker.func_wrap(
-        "unkernel",
-        "wasm_driver_net_init",
-        |caller: Caller<'_, TaskStore>, mac_ptr: i64| -> i64 {
-            let vm = &caller.data().vm;
-            let guard = vm.net.lock().unwrap();
-            let Some(net) = guard.as_ref() else {
-                return -1;
-            };
-            vm.mem_write(mac_ptr as usize, &net.mac());
-            0
-        },
-    )?;
-    linker.func_wrap(
-        "unkernel",
-        "wasm_driver_net_rx_len",
-        |caller: Caller<'_, TaskStore>| -> i64 {
-            let guard = caller.data().vm.net.lock().unwrap();
-            guard.as_ref().map(|n| n.rx_len() as i64).unwrap_or(0)
-        },
-    )?;
+    // No network device: a guest reaches nothing but what its pipe leads to.
+    linker.func_wrap("unkernel", "wasm_driver_net_init", |_: i64| -> i64 { -1 })?;
+    linker.func_wrap("unkernel", "wasm_driver_net_rx_len", || -> i64 { 0 })?;
     linker.func_wrap(
         "unkernel",
         "wasm_driver_net_recv",
-        |caller: Caller<'_, TaskStore>, buf_ptr: i64, max: i64| -> i64 {
-            let vm = &caller.data().vm;
-            if max < 0
-                || (buf_ptr != 0
-                    && vm
-                        .buffer(
-                            buf_ptr as u64,
-                            (max as u64).min(MAX_PACKET_BYTES as u64),
-                            MAX_PACKET_BYTES,
-                        )
-                        .is_none())
-            {
-                return -i64::from(EIO);
-            }
-            let frame = { vm.net.lock().unwrap().as_ref().and_then(|n| n.recv_frame()) };
-            let Some(frame) = frame else {
-                return 0;
-            };
-            if buf_ptr != 0 {
-                let n = frame.len().min(max as usize).min(MAX_PACKET_BYTES);
-                vm.mem_write(buf_ptr as usize, &frame[..n]);
-            }
-            frame.len() as i64
-        },
+        |_: i64, _: i64| -> i64 { 0 },
     )?;
     linker.func_wrap(
         "unkernel",
         "wasm_driver_net_send",
-        |caller: Caller<'_, TaskStore>, buf_ptr: i64, len: i64| -> i64 {
-            let vm = &caller.data().vm;
-            let net = { vm.net.lock().unwrap().clone() };
-            let Some(net) = net else {
-                return -1;
-            };
-            let Some(range) = vm.buffer(buf_ptr as u64, len as u64, MAX_PACKET_BYTES) else {
-                return -EIO as i64;
-            };
-            let mut frame = vec![0u8; range.len()];
-            vm.mem_read(range.start, &mut frame);
-            vm.vmi
-                .record_net_tx_on_cpu(caller.data().cpu_id, &vm.monitor);
-            net.send_frame(&frame);
-            len
-        },
+        |_: i64, _: i64| -> i64 { -1 },
     )?;
 
     linker.func_wrap("unkernel", "wasm_driver_input_init", || -> i64 {
@@ -2739,16 +2350,6 @@ fn load_cached_artifacts(
     Ok((entry, load_ms))
 }
 
-fn compute_allow_outbound_tcp(cfg: &VmConfig) -> bool {
-    (cfg.net.enabled
-        || !cfg.net.allow_hosts.is_empty()
-        || cfg.net.vmi_tls
-        || cfg.net.mitm_tls
-        || cfg.monitor.ask_net)
-        && !cfg.net.sinkhole
-        && !cfg.net.deny_all_egress
-}
-
 /// A live `unkernel` Linux VM running inside `wasmtime`.
 pub struct Vm {
     state: Arc<VmState>,
@@ -2756,11 +2357,7 @@ pub struct Vm {
     p9: Arc<P9Server>,
     monitor: Arc<Monitor>,
     vmi: Arc<VmiTracker>,
-    mitm_ca_pem: Option<String>,
-    oci_config: Option<crate::oci::OciImageConfig>,
-    _oci_staging: Option<Arc<tempfile::TempDir>>,
     boot_config: VmConfig,
-    has_data_disk: bool,
     sandbox_status: SandboxStatus,
     timings: BootTimings,
 }
@@ -2783,20 +2380,16 @@ impl Vm {
     /// and `/init` while preserving `tmpfs`, `/tmp/*`, installed packages in RAM, and running tasks.
     pub fn restore_ram_snapshot(
         snap: &RamSnapshot,
-        net: Option<NetConfig>,
         monitor: Option<MonitorConfig>,
     ) -> Result<Self> {
         let mut cfg = snap.base_config.clone();
-        if let Some(n) = net {
-            cfg.net = n;
-        }
         if let Some(m) = monitor {
             cfg.monitor = m;
         }
         Self::boot_internal(cfg, Some(snap))
     }
 
-    fn boot_internal(mut cfg: VmConfig, ram_restore: Option<&RamSnapshot>) -> Result<Self> {
+    fn boot_internal(cfg: VmConfig, ram_restore: Option<&RamSnapshot>) -> Result<Self> {
         let t_total = Instant::now();
         if !(1..=MAX_VCPUS).contains(&cfg.cpus) {
             bail!("cpus {} out of supported range (1..={MAX_VCPUS})", cfg.cpus);
@@ -2807,7 +2400,6 @@ impl Vm {
                 cfg.memory_mib
             );
         }
-        let forwards = bind_port_forwards(&cfg.net.port_forwards)?;
 
         // Keep the effective runtime policy and clear transient snapshot payloads.
         let mut boot_config = cfg.clone();
@@ -2817,50 +2409,18 @@ impl Vm {
         let engine = shared_engine()?;
 
         let cache_root = cfg.cache_dir.clone().unwrap_or_else(default_cache_dir);
-        let mut oci_config: Option<crate::oci::OciImageConfig> = None;
-        let mut image_mount = None;
-        let mut oci_staging = None;
-        if let Some(image_ref) = &cfg.image {
-            let oci = crate::oci::fetch_oci_rootfs(image_ref, "arm64", &cache_root, cfg.offline)?;
-            let existing = cfg
-                .mounts
-                .iter()
-                .position(|m| m.guest_path.trim_end_matches('/') == "/mnt/oci");
-            if let Some(metadata) = oci.metadata() {
-                let index = existing.unwrap_or(cfg.mounts.len());
-                if existing.is_none()
-                    || (cfg.mounts[index].copy_on_write
-                        && std::fs::canonicalize(&cfg.mounts[index].host_path)?
-                            == std::fs::canonicalize(&oci.rootfs_dir)?)
-                {
-                    image_mount = Some((index, metadata));
-                }
-            }
-            oci_staging = Some(oci.staging);
-            oci_config = Some(oci.config);
-            if existing.is_none() {
-                cfg.mounts.push(MountSpec {
-                    host_path: oci.rootfs_dir,
-                    guest_path: "/mnt/oci".to_string(),
-                    read_only: false,
-                    copy_on_write: true,
-                });
-            }
-        }
         let (artifacts, module_load_ms) = load_cached_artifacts(&engine, &cfg, &cache_root)?;
 
         let mut disks = Vec::new();
         if let Some((path, file)) = &artifacts.distro_disk {
             disks.push(BlockDevice::from_readonly_file(path, file.clone())?);
         }
-        let mut has_data_disk = false;
         if let Some(disk_snap) = &cfg.data_disk_snapshot_state {
             let mut disk = BlockDevice::from_snapshot(disk_snap)?;
             disk.read_only = cfg.data_disk_ro;
             disks.push(disk);
             boot_config.data_disk = Some(disk_snap.base_path.clone());
             boot_config.data_disk_snapshot = true;
-            has_data_disk = true;
         } else if let Some(data_path) = &cfg.data_disk {
             if !data_path.exists() {
                 if cfg.data_disk_ro {
@@ -2876,24 +2436,7 @@ impl Vm {
                 cfg.data_disk_ro,
                 cfg.data_disk_snapshot,
             )?);
-            has_data_disk = true;
         }
-
-        // Pre-read host DNS resolvers BEFORE Landlock locks down /etc
-        let net_enabled = cfg.net.enabled
-            || cfg.net.deny_all_egress
-            || cfg.net.sinkhole
-            || !cfg.net.allow_hosts.is_empty()
-            || !forwards.is_empty()
-            || cfg.net.vmi_tls
-            || cfg.net.mitm_tls
-            || cfg.monitor.ask_net;
-        let allow_outbound_tcp = compute_allow_outbound_tcp(&cfg);
-        let host_resolvers = if net_enabled {
-            load_host_resolvers()
-        } else {
-            Vec::new()
-        };
 
         // Ensure mounted host directories exist before Landlock locks down filesystem opens
         let mut grants = Vec::with_capacity(cfg.mounts.len());
@@ -2982,7 +2525,6 @@ impl Vm {
             wake_mu: Mutex::new(VecDeque::new()),
             open_files: Mutex::new(HashMap::new()),
             vsock: Mutex::new(None),
-            net: Mutex::new(None),
             pause,
             monitor: monitor.clone(),
             vmi: vmi.clone(),
@@ -3109,47 +2651,11 @@ impl Vm {
         }
         *state.vsock.lock().unwrap() = Some(vsock.clone());
 
-        let mitm_ca = if cfg.net.mitm_tls || cfg.net.sinkhole {
-            Some(MitmCa::generate(cfg.net.mitm_insecure_upstream)?)
-        } else {
-            None
-        };
-        let mitm_ca_pem = mitm_ca.as_ref().map(|ca| ca.ca_cert_pem().to_string());
-
-        // Construct NetStack (with pre-bound PortForward listeners) BEFORE Landlock takes effect.
-        if net_enabled {
-            let mut net_cfg = cfg.net.clone();
-            net_cfg.enabled = true;
-            let vmi_tls_ctx = if net_cfg.vmi_tls {
-                Some(VmiTlsContext::new(
-                    state.memory.clone(),
-                    state.memory_bytes,
-                    net_cfg.tls_keylog_file.clone(),
-                ))
-            } else {
-                None
-            };
-            let net = NetStack::with_bound_forwards(
-                net_cfg,
-                host_resolvers,
-                Some(monitor.clone()),
-                vmi_tls_ctx,
-                mitm_ca.clone(),
-                GUEST_MAC_DEFAULT,
-                GUEST_IP,
-                false,
-                None,
-                state.irq_callback(IRQ_NET_BIT),
-                forwards,
-            )?;
-            *state.net.lock().unwrap() = Some(Arc::new(NetStackDevice(net)));
-        }
-
         let p9 = P9Server::attach(&vsock, Some(monitor.clone()));
 
         // Apply optional Linux Landlock self-sandboxing inside a dedicated per-VM worker-spawner
         // thread so all vCPU/boot/epoch workers inherit confinement while leaving the caller thread
-        // (and VmPool replenisher / `:cow` commit_workspace()) unrestricted.
+        // (and `:cow` commit_workspace()) unrestricted.
         let apply_sandbox = cfg.sandbox || cfg.require_sandbox;
         let require_sandbox = cfg.require_sandbox;
         let (status_tx, status_rx) = mpsc::sync_channel::<Result<SandboxStatus>>(1);
@@ -3158,7 +2664,7 @@ impl Vm {
             .name("unkernel-spawner".into())
             .spawn(move || {
                 let status = if apply_sandbox {
-                    match apply_landlock(&grants, allow_outbound_tcp) {
+                    match apply_landlock(&grants, false) {
                         Ok(st) => {
                             if require_sandbox && !st.enabled {
                                 Err(format_err!(
@@ -3293,32 +2799,13 @@ impl Vm {
         }
         let ready_ms = t_boot.elapsed().as_millis() as u64;
 
-        // If transparent MITM TLS inspection is enabled, install the ephemeral lab Root CA into
-        // the disposable guest trust store (never touches host files).
-        if let Some(ca_pem) = &mitm_ca_pem {
-            let mut install_ca = ExecOptions::shell(
-                "mkdir -p /etc/ssl/certs && printf '\\n' >> /etc/ssl/certs/ca-certificates.crt && cat >> /etc/ssl/certs/ca-certificates.crt",
-            );
-            install_ca.user = Some("root".to_string());
-            install_ca.stdin = Some(ca_pem.as_bytes().to_vec());
-            install_ca.timeout_ms = Some(5_000);
-            if let Err(e) = exec_subprocess(&vsock, &install_ca) {
-                state.stop_workers(1);
-                return Err(e.context("install ephemeral MITM Root CA in guest"));
-            }
-        }
-
         // Mount configured host directories via 9P2000.L over vsock (including :cow overlays)
-        for (index, m) in cfg.mounts.iter().enumerate() {
+        for m in &cfg.mounts {
             let want = m.guest_path.trim_end_matches('/');
             let snap = cfg
                 .workspace_snapshots
                 .iter()
                 .find(|s| s.guest_path.trim_end_matches('/') == want);
-            let metadata = image_mount
-                .as_ref()
-                .filter(|(i, _)| *i == index)
-                .map(|(_, metadata)| metadata.clone());
             if let Err(e) = p9.mount_with_image_metadata(
                 &vsock,
                 &m.host_path,
@@ -3326,28 +2813,12 @@ impl Vm {
                 m.read_only,
                 m.copy_on_write || snap.is_some(),
                 snap,
-                metadata,
+                None,
                 15_000,
             ) {
                 state.stop_workers(1);
                 return Err(e);
             }
-        }
-
-        if oci_config.is_some() {
-            let mut prep_oci = ExecOptions::shell(
-                "mkdir -p /mnt/oci/proc /mnt/oci/dev /mnt/oci/sys /mnt/oci/etc/ssl/certs && \
-                 mount -t proc proc /mnt/oci/proc 2>/dev/null || true; \
-                 mount --bind /dev /mnt/oci/dev 2>/dev/null || true; \
-                 mount --bind /sys /mnt/oci/sys 2>/dev/null || true; \
-                 cp /etc/resolv.conf /mnt/oci/etc/resolv.conf 2>/dev/null || true; \
-                 if [ -f /etc/ssl/certs/ca-certificates.crt ]; then \
-                   cat /etc/ssl/certs/ca-certificates.crt >> /mnt/oci/etc/ssl/certs/ca-certificates.crt 2>/dev/null || true; \
-                 fi",
-            );
-            prep_oci.user = Some("root".to_string());
-            prep_oci.timeout_ms = Some(15_000);
-            let _ = exec_subprocess(&vsock, &prep_oci);
         }
 
         // Auto-calibrate Level-3 VMI task_struct offsets directly from SharedMemory once boot +
@@ -3369,11 +2840,7 @@ impl Vm {
             p9,
             monitor,
             vmi,
-            mitm_ca_pem,
-            oci_config,
-            _oci_staging: oci_staging,
             boot_config,
-            has_data_disk,
             sandbox_status,
             timings,
         })
@@ -3387,23 +2854,7 @@ impl Vm {
             }
             bail!("VM has already exited");
         }
-        let res = if let Some(oci) = &self.oci_config {
-            let mut wrapped = opts.clone();
-            let mut chroot_args = vec!["/mnt/oci".to_string(), opts.program.clone()];
-            chroot_args.extend(opts.args.iter().cloned());
-            wrapped.program = "chroot".to_string();
-            wrapped.args = chroot_args;
-            wrapped.user = Some("root".to_string());
-            for (k, v) in &oci.env {
-                wrapped.env.entry(k.clone()).or_insert_with(|| v.clone());
-            }
-            if wrapped.cwd.is_none() {
-                wrapped.cwd = oci.working_dir.clone();
-            }
-            exec_subprocess(&self.vsock, &wrapped)
-        } else {
-            exec_subprocess(&self.vsock, opts)
-        };
+        let res = exec_subprocess(&self.vsock, opts);
         if res.is_err() && self.state.timed_out.load(Ordering::SeqCst) {
             bail!("VM timed out (epoch interrupted)");
         }
@@ -3514,71 +2965,6 @@ impl Vm {
         crate::vsock::VsockListener::bind(&self.vsock, port)
     }
 
-    /// Capture a forkable Tier-A [`VmSnapshot`] of the persistent ext4 data disk (if attached)
-    /// and every `:cow` 9P workspace overlay.
-    ///
-    /// When a writable data disk is attached and the VM is running, flushes the guest ext4 page
-    /// cache with `sync` first so all OS/package writes are persisted in the snapshot.
-    pub fn snapshot(&self) -> Result<VmSnapshot> {
-        let disk = if self.has_data_disk {
-            let data_dev = self
-                .state
-                .disks
-                .last()
-                .ok_or_else(|| format_err!("missing data disk device"))?;
-            if !data_dev.read_only && !self.is_paused() && !self.state.exited.load(Ordering::SeqCst)
-            {
-                let mut opts = ExecOptions::new("sync", Vec::<String>::new());
-                opts.user = Some("root".to_string());
-                opts.timeout_ms = Some(5_000);
-                let result = self
-                    .exec(&opts)
-                    .context("flush guest disk before snapshot")?;
-                if result.exit_code != Some(0) || result.signal.is_some() {
-                    bail!(
-                        "guest disk sync failed before snapshot: {}",
-                        result.stderr_lossy()
-                    );
-                }
-            }
-            Some(data_dev.snapshot()?)
-        } else {
-            None
-        };
-        let workspaces = self.p9.snapshot_all_workspaces();
-        Ok(VmSnapshot {
-            base_config: self.boot_config.clone(),
-            disk,
-            workspaces,
-        })
-    }
-
-    /// Boot an independent branch VM from an existing [`VmSnapshot`].
-    ///
-    /// Both the branch's ext4 disk overlay and all `:cow` workspaces start from the exact captured
-    /// state and diverge completely independently without touching the host disk or host files.
-    pub fn branch_from_snapshot(
-        snap: &VmSnapshot,
-        net: Option<NetConfig>,
-        monitor: Option<MonitorConfig>,
-    ) -> Result<Self> {
-        if snap.workspaces.iter().any(|w| {
-            w.host_root.as_os_str().is_empty()
-                && !(w.guest_path.trim_end_matches('/') == "/mnt/oci"
-                    && snap.base_config.image.is_some())
-        }) {
-            bail!("snapshot workspace requires an explicit local :cow mount (load_with_config)");
-        }
-        let mut cfg = snap.branch_config();
-        if let Some(n) = net {
-            cfg.net = n;
-        }
-        if let Some(m) = monitor {
-            cfg.monitor = m;
-        }
-        Self::boot(cfg)
-    }
-
     /// Return the pending created/modified/deleted file diff for a `:cow` workspace mount.
     pub fn workspace_diff(&self, guest_path: &str) -> Result<WorkspaceDiff> {
         self.p9.diff_workspace(guest_path)
@@ -3628,11 +3014,6 @@ impl Vm {
     /// Return the dynamically auto-calibrated Linux `task_struct` offsets (if calibration succeeded).
     pub fn vmi_offsets(&self) -> Option<TaskStructOffsets> {
         self.vmi.offsets()
-    }
-
-    /// Return the ephemeral MITM Root CA PEM certificate if `--mitm-tls` is active on this VM.
-    pub fn mitm_ca_pem(&self) -> Option<&str> {
-        self.mitm_ca_pem.as_deref()
     }
 
     /// Attach an interactive PTY shell to host stdin/stdout.
@@ -3747,205 +3128,6 @@ impl Drop for Vm {
     }
 }
 
-struct VmPoolQueue {
-    ready: VecDeque<Vm>,
-    inflight: usize,
-    closed: bool,
-}
-
-struct VmPoolInner {
-    snapshot: VmSnapshot,
-    net: Option<NetConfig>,
-    monitor: Option<MonitorConfig>,
-    target_size: usize,
-    queue: Mutex<VmPoolQueue>,
-    cv: Condvar,
-}
-
-/// Pool of pre-warmed branch [`Vm`]s created from a [`VmSnapshot`].
-///
-/// [`VmPool::acquire`] returns a ready-to-exec Linux micro-VM in sub-millisecond time while a
-/// background thread replenishes the pool asynchronously. Dropping or calling
-/// [`VmPool::shutdown`] cleanly shuts down every pre-warmed VM and stops replenishment.
-pub struct VmPool {
-    inner: Arc<VmPoolInner>,
-    replenisher: Mutex<Option<std::thread::JoinHandle<()>>>,
-}
-
-impl VmPool {
-    /// Pre-boot `size` warm branch VMs from `snapshot` in parallel and start background
-    /// replenishment.
-    pub fn new(
-        snapshot: VmSnapshot,
-        size: usize,
-        net: Option<NetConfig>,
-        monitor: Option<MonitorConfig>,
-    ) -> Result<Self> {
-        if size == 0 {
-            bail!("VmPool size must be at least 1");
-        }
-
-        // Pre-warm the initial `size` branches in parallel so the first `acquire()` is instant.
-        let mut handles = Vec::with_capacity(size);
-        for i in 0..size {
-            let snap = snapshot.clone();
-            let n = net.clone();
-            let m = monitor.clone();
-            handles.push(
-                std::thread::Builder::new()
-                    .name(format!("unkernel-pool-init-{i}"))
-                    .spawn(move || Vm::branch_from_snapshot(&snap, n, m))
-                    .context("spawn VmPool warmup thread")?,
-            );
-        }
-
-        let mut initial = VecDeque::with_capacity(size);
-        let mut first_err: Option<wasmtime::Error> = None;
-        for h in handles {
-            match h.join() {
-                Ok(Ok(vm)) => initial.push_back(vm),
-                Ok(Err(e)) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-                Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(format_err!("VmPool warmup thread panicked"));
-                    }
-                }
-            }
-        }
-        if let Some(err) = first_err {
-            for vm in initial {
-                vm.shutdown();
-            }
-            return Err(err);
-        }
-
-        let inner = Arc::new(VmPoolInner {
-            snapshot,
-            net,
-            monitor,
-            target_size: size,
-            queue: Mutex::new(VmPoolQueue {
-                ready: initial,
-                inflight: 0,
-                closed: false,
-            }),
-            cv: Condvar::new(),
-        });
-
-        let bg = inner.clone();
-        let replenisher = std::thread::Builder::new()
-            .name("unkernel-pool-replenish".into())
-            .spawn(move || {
-                loop {
-                    {
-                        let mut q = bg.queue.lock().unwrap();
-                        while !q.closed && (q.ready.len() + q.inflight) >= bg.target_size {
-                            q = bg.cv.wait(q).unwrap();
-                        }
-                        if q.closed {
-                            break;
-                        }
-                        q.inflight += 1;
-                    }
-
-                    let booted =
-                        Vm::branch_from_snapshot(&bg.snapshot, bg.net.clone(), bg.monitor.clone());
-
-                    let mut discard: Option<Vm> = None;
-                    {
-                        let mut q = bg.queue.lock().unwrap();
-                        q.inflight = q.inflight.saturating_sub(1);
-                        match booted {
-                            Ok(vm) if !q.closed => {
-                                q.ready.push_back(vm);
-                                bg.cv.notify_all();
-                            }
-                            Ok(vm) => {
-                                discard = Some(vm);
-                            }
-                            Err(e) => {
-                                if !q.closed {
-                                    eprintln!("[unkernel-rs] VmPool replenish failed: {e:#}");
-                                    drop(q);
-                                    std::thread::sleep(Duration::from_millis(250));
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    if let Some(vm) = discard {
-                        vm.shutdown();
-                    }
-                }
-            })
-            .context("spawn VmPool replenisher thread")?;
-
-        Ok(Self {
-            inner,
-            replenisher: Mutex::new(Some(replenisher)),
-        })
-    }
-
-    /// Acquire a ready-to-exec warm [`Vm`] from the pool.
-    ///
-    /// Returns immediately (< 1 ms) whenever a pre-warmed branch is queued, and wakes the
-    /// background replenisher. If the pool is temporarily drained by burst callers, falls back
-    /// to booting a fresh branch directly without blocking the replenisher.
-    pub fn acquire(&self) -> Result<Vm> {
-        {
-            let mut q = self.inner.queue.lock().unwrap();
-            if q.closed {
-                bail!("VmPool has been shut down");
-            }
-            if let Some(vm) = q.ready.pop_front() {
-                self.inner.cv.notify_all();
-                return Ok(vm);
-            }
-        }
-        Vm::branch_from_snapshot(
-            &self.inner.snapshot,
-            self.inner.net.clone(),
-            self.inner.monitor.clone(),
-        )
-    }
-
-    /// Number of pre-warmed [`Vm`] instances currently queued and ready for instant [`VmPool::acquire`].
-    pub fn available(&self) -> usize {
-        self.inner.queue.lock().unwrap().ready.len()
-    }
-
-    /// Configured target number of pre-warmed [`Vm`] instances maintained by this pool.
-    pub fn target_size(&self) -> usize {
-        self.inner.target_size
-    }
-
-    /// Stop background replenishment and cleanly shut down all pre-warmed [`Vm`] instances.
-    pub fn shutdown(&self) {
-        let drained: Vec<Vm> = {
-            let mut q = self.inner.queue.lock().unwrap();
-            q.closed = true;
-            self.inner.cv.notify_all();
-            q.ready.drain(..).collect()
-        };
-        for vm in drained {
-            vm.shutdown();
-        }
-        if let Some(h) = self.replenisher.lock().unwrap().take() {
-            let _ = h.join();
-        }
-    }
-}
-
-impl Drop for VmPool {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4050,215 +3232,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshots_without_a_cpu_count_default_to_one() -> Result<()> {
-        let legacy: PortableVmSnapshot = serde_json::from_value(serde_json::json!({
-            "memory_mib": 128, "unkernel_version": DEFAULT_UNKERNEL_VERSION,
-            "mounts": [], "workspaces": [], "data_disk_ro": false, "data_disk_snapshot": false
-        }))?;
-        assert_eq!(legacy.cpus, 1);
-        let legacy_ram: PortableRamHeader = serde_json::from_value(serde_json::json!({
-            "kernel_version": DEFAULT_UNKERNEL_VERSION, "memory_bytes": 128 << 20,
-            "monotonic_ns": 10, "run_meta": []
-        }))?;
-        assert_eq!(legacy_ram.cpus, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn imported_snapshot_releases_only_locally_bound_capabilities() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("checkpoint.uksnap");
-        let snapshot = VmSnapshot {
-            base_config: VmConfig {
-                distro_file: Some("previous-rootfs".into()),
-                bundle_file: Some("previous-kernel".into()),
-                mounts: vec![MountSpec::parse("previous:/work:rw")?],
-                offline: true,
-                sandbox: true,
-                require_sandbox: true,
-                vm_timeout: Some(Duration::from_secs(8)),
-                net: NetConfig {
-                    enabled: true,
-                    allow_hosts: vec!["example.org".to_string()],
-                    ..NetConfig::default()
-                },
-                monitor: MonitorConfig {
-                    audit_enabled: true,
-                    ask_fs_write: true,
-                    freeze_on_ask: true,
-                    ..MonitorConfig::default()
-                },
-                ..VmConfig::default()
-            },
-            disk: None,
-            workspaces: Vec::new(),
-        };
-        snapshot.save(&path)?;
-        let config = VmSnapshot::load(&path)?.branch_config();
-        assert!(config.offline && !config.sandbox && !config.require_sandbox);
-        assert_eq!(config.vm_timeout, Some(Duration::from_secs(8)));
-        assert!(
-            config.mounts.is_empty()
-                && config.distro_file.is_none()
-                && config.bundle_file.is_none()
-        );
-        assert!(!config.net.enabled && config.net.allow_hosts.is_empty());
-        assert!(config.monitor.audit_file.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn mcp_branch_rebinds_saved_workspaces_to_operator_mounts() -> Result<()> {
-        let saved_workspace: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
-            "host_root": "previous-workspace",
-            "guest_path": "/work/",
-            "layer": {"entries": {}, "opaque_dirs": [], "discard_gen": 0}
-        }))?;
-        let snapshot = VmSnapshot {
-            base_config: VmConfig {
-                distro_file: Some("previous-rootfs.erofs".into()),
-                bundle_file: Some("previous-kernel.wasm".into()),
-                memory_mib: 256,
-                offline: true,
-                ..VmConfig::default()
-            },
-            disk: None,
-            workspaces: vec![saved_workspace],
-        };
-        let mut local = VmConfig {
-            distro_file: Some("configured-rootfs.erofs".into()),
-            bundle_file: Some("configured-kernel.wasm".into()),
-            data_disk: Some("configured-disk.ext4".into()),
-            mounts: vec![MountSpec::parse("configured-workspace:/work:cow")?],
-            ..VmConfig::default()
-        };
-        let branch = snapshot.runtime_branch_config(&local)?;
-        assert_eq!(branch.memory_mib, local.memory_mib);
-        assert_eq!(branch.distro_file, local.distro_file);
-        assert_eq!(branch.bundle_file, local.bundle_file);
-        assert!(branch.offline && branch.data_disk.is_none());
-        assert_eq!(branch.mounts.len(), 1);
-        assert_eq!(
-            branch.workspace_snapshots[0].host_root,
-            local.mounts[0].host_path
-        );
-        assert_eq!(branch.workspace_snapshots[0].guest_path, "/work");
-
-        local.mounts[0].copy_on_write = false;
-        local.mounts[0].read_only = true;
-        assert!(snapshot.runtime_branch_config(&local).is_err());
-        Ok(())
-    }
-
-    mod properties {
-        use super::*;
-        use hegel::{TestCase, generators as gs};
-
-        #[hegel::test(test_cases = 128)]
-        fn mcp_restore_keeps_operator_authority_and_stricter_limits(tc: TestCase) {
-            let draw_timeout = || {
-                tc.draw(gs::booleans()).then(|| {
-                    Duration::from_millis(
-                        tc.draw(gs::integers::<u64>().min_value(1).max_value(60_000)),
-                    )
-                })
-            };
-            let saved = VmConfig {
-                cpus: tc.draw(gs::integers::<u32>().min_value(1).max_value(MAX_VCPUS)),
-                memory_mib: tc.draw(gs::integers::<u32>().min_value(48).max_value(2048)),
-                no_disk_cache: tc.draw(gs::booleans()),
-                offline: tc.draw(gs::booleans()),
-                sandbox: tc.draw(gs::booleans()),
-                require_sandbox: tc.draw(gs::booleans()),
-                vm_timeout: draw_timeout(),
-                net: NetConfig {
-                    enabled: tc.draw(gs::booleans()),
-                    allow_hosts: vec!["saved.example".into()],
-                    ..NetConfig::default()
-                },
-                bundle_file: Some("saved/kernel.wasm".into()),
-                distro_file: Some("saved/rootfs.erofs".into()),
-                ..VmConfig::default()
-            };
-            let copy_on_write = tc.draw(gs::booleans());
-            let guest_path = format!("/workspace-{}", tc.draw(gs::integers::<u16>()));
-            let local = VmConfig {
-                cpus: tc.draw(gs::integers::<u32>().min_value(1).max_value(MAX_VCPUS)),
-                memory_mib: tc.draw(gs::integers::<u32>().min_value(48).max_value(2048)),
-                no_disk_cache: tc.draw(gs::booleans()),
-                offline: tc.draw(gs::booleans()),
-                sandbox: tc.draw(gs::booleans()),
-                require_sandbox: tc.draw(gs::booleans()),
-                vm_timeout: draw_timeout(),
-                net: NetConfig {
-                    enabled: tc.draw(gs::booleans()),
-                    allow_hosts: vec!["configured.example".into()],
-                    ..NetConfig::default()
-                },
-                bundle_file: Some("configured/kernel.wasm".into()),
-                distro_file: Some("configured/rootfs.erofs".into()),
-                mounts: vec![MountSpec {
-                    host_path: "configured/work".into(),
-                    guest_path: guest_path.clone(),
-                    read_only: !copy_on_write,
-                    copy_on_write,
-                }],
-                ..VmConfig::default()
-            };
-            let workspace = serde_json::from_value(serde_json::json!({
-                "host_root": "saved/work",
-                "guest_path": format!("{guest_path}/"),
-                "layer": {"entries": {}, "opaque_dirs": [], "discard_gen": 0}
-            }))
-            .unwrap();
-            let snapshot = VmSnapshot {
-                base_config: saved.clone(),
-                disk: None,
-                workspaces: vec![workspace],
-            };
-            let directory = tempfile::tempdir().unwrap();
-            let archive = directory.path().join("checkpoint.uksnap");
-            snapshot.save(&archive).unwrap();
-            let loaded = VmSnapshot::read_archive(std::fs::File::open(&archive).unwrap()).unwrap();
-            assert_eq!(loaded.branch_config().cpus, saved.cpus);
-            let branch = loaded.runtime_branch_config(&local);
-            if !copy_on_write {
-                assert!(branch.is_err());
-                return;
-            }
-
-            let branch = branch.unwrap();
-            assert_eq!(branch.bundle_file, local.bundle_file);
-            assert_eq!(branch.distro_file, local.distro_file);
-            assert_eq!(branch.net.enabled, local.net.enabled);
-            assert_eq!(branch.net.allow_hosts, local.net.allow_hosts);
-            assert_eq!(branch.memory_mib, saved.memory_mib.min(local.memory_mib));
-            assert_eq!(branch.cpus, saved.cpus.min(local.cpus));
-            assert_eq!(branch.offline, saved.offline || local.offline);
-            assert_eq!(
-                branch.no_disk_cache,
-                saved.no_disk_cache || local.no_disk_cache
-            );
-            assert_eq!(branch.sandbox, local.sandbox);
-            assert_eq!(branch.require_sandbox, local.require_sandbox);
-            let expected_timeout = match (saved.vm_timeout, local.vm_timeout) {
-                (Some(saved), Some(local)) => Some(saved.min(local)),
-                (saved, local) => saved.or(local),
-            };
-            assert_eq!(branch.vm_timeout, expected_timeout);
-            assert_eq!(branch.mounts.len(), 1);
-            assert_eq!(branch.mounts[0].host_path, local.mounts[0].host_path);
-            assert!(branch.mounts[0].copy_on_write && !branch.mounts[0].read_only);
-            assert_eq!(branch.workspace_snapshots.len(), 1);
-            assert_eq!(
-                branch.workspace_snapshots[0].host_root,
-                local.mounts[0].host_path
-            );
-            assert_eq!(branch.workspace_snapshots[0].guest_path, guest_path);
-        }
-    }
-
-    #[test]
     fn mount_spec_parsing() {
         let rw = MountSpec::parse("./work:/workspace").unwrap();
         assert_eq!(rw.host_path, PathBuf::from("./work"));
@@ -4303,39 +3276,6 @@ mod tests {
         assert!(MountSpec::parse("/only-one").is_err());
         assert!(MountSpec::parse("a:b:invalid").is_err());
         assert!(MountSpec::parse(r"C:\only-drive").is_err());
-    }
-
-    #[test]
-    fn allow_outbound_tcp_blocks_sinkhole_deny_egress_and_inbound_only_forwards() {
-        let mut cfg = VmConfig::default();
-        assert!(!compute_allow_outbound_tcp(&cfg));
-
-        // Inbound-only port forward without outbound net stays outbound-blocked.
-        cfg.net.port_forwards.push(crate::net::PortForward {
-            host_ip: std::net::Ipv4Addr::LOCALHOST,
-            host_port: 0,
-            guest_port: 8080,
-        });
-        assert!(!compute_allow_outbound_tcp(&cfg));
-
-        // Explicit outbound net allows TCP connect unless sinkhole or deny_all_egress is set.
-        cfg.net.enabled = true;
-        assert!(compute_allow_outbound_tcp(&cfg));
-
-        cfg.net.sinkhole = true;
-        assert!(!compute_allow_outbound_tcp(&cfg));
-
-        cfg.net.sinkhole = false;
-        cfg.net.deny_all_egress = true;
-        assert!(!compute_allow_outbound_tcp(&cfg));
-
-        // Allowlist / ask_net enable outbound TCP when not in sinkhole/deny-all mode.
-        cfg.net.enabled = false;
-        cfg.net.deny_all_egress = false;
-        cfg.net.allow_hosts.push("example.org".into());
-        assert!(compute_allow_outbound_tcp(&cfg));
-        cfg.net.sinkhole = true;
-        assert!(!compute_allow_outbound_tcp(&cfg));
     }
 
     #[test]
@@ -4406,7 +3346,6 @@ mod tests {
             wake_mu: Mutex::new(VecDeque::new()),
             open_files: Mutex::new(HashMap::new()),
             vsock: Mutex::new(None),
-            net: Mutex::new(None),
             pause,
             monitor,
             vmi,
@@ -4464,10 +3403,6 @@ mod tests {
                 read_only: false,
                 copy_on_write: true,
             }],
-            net: NetConfig {
-                sinkhole: true,
-                ..NetConfig::default()
-            },
             ..VmConfig::default()
         })?;
         let st = vm.sandbox_status().clone();
