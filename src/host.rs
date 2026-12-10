@@ -11,11 +11,9 @@ use crate::jit::{JitStats, SharedJitState, TaskJitState};
 use crate::kwtty::{
     ExecOptions, ExecResult, exec_subprocess, run_interactive_pty, run_stdio_pipes,
 };
-use crate::monitor::{ApprovalDecision, ApprovalRequest, Monitor, MonitorConfig, PauseController};
 use crate::sandbox::{
     SandboxPathGrant, SandboxStatus, apply_landlock, fill_random, init_rss_handle, peak_rss_mib,
 };
-use crate::vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
 use crate::vsock::VsockHost;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -179,18 +177,10 @@ pub struct VmConfig {
     pub data_disk_snapshot: bool,
     /// Optional pre-populated [`WorkspaceSnapshot`] overlays seeded onto matching `:cow` mounts.
     pub workspace_snapshots: Vec<WorkspaceSnapshot>,
-    /// Host-side audit telemetry, interactive approval gates, and freeze-on-ask policy.
-    pub monitor: MonitorConfig,
     pub vm_timeout: Option<Duration>,
-    /// Fast-forward idle guest clock waits (`sleep()`, `nanosleep()`, `setTimeout()`) by advancing
-    /// a virtual clock offset in `clock_time_get` / `poll_oneoff` (defeats malware time-bombs).
-    pub time_warp: bool,
     pub sandbox: bool,
     pub require_sandbox: bool,
     pub forward_console: bool,
-    /// Optional TCP bind address (e.g. `"127.0.0.1:2323"`) bridging raw guest console stdin/stdout
-    /// so external terminals can attach via `socat -,raw,echo=0 TCP:127.0.0.1:2323`.
-    pub tcp_console: Option<String>,
 }
 
 impl Default for VmConfig {
@@ -212,13 +202,10 @@ impl Default for VmConfig {
             data_disk_ro: false,
             data_disk_snapshot: false,
             workspace_snapshots: Vec::new(),
-            monitor: MonitorConfig::default(),
             vm_timeout: None,
-            time_warp: false,
             sandbox: false,
             require_sandbox: false,
             forward_console: false,
-            tcp_console: None,
         }
     }
 }
@@ -250,8 +237,6 @@ struct PortableRamHeader {
     distro: Option<String>,
     #[serde(default)]
     disk: Option<DiskOverlayIndex>,
-    #[serde(default)]
-    vmi_offsets: Option<TaskStructOffsets>,
     run_meta: Vec<(u64, usize)>,
 }
 
@@ -289,7 +274,6 @@ impl PortableRamHeader {
 #[derive(Clone)]
 pub struct RamSnapshot {
     base_config: VmConfig,
-    vmi_offsets: Option<TaskStructOffsets>,
     pub memory_bytes: usize,
     pub monotonic_ns: u64,
     pub vsock_init: Option<(u32, u32)>,
@@ -316,8 +300,8 @@ impl RamSnapshot {
     }
 
     /// Restore a live Linux VM from this RAM checkpoint via `kw_resume` (skips kernel boot).
-    pub fn restore(&self, monitor: Option<MonitorConfig>) -> Result<Vm> {
-        Vm::restore_ram_snapshot(self, monitor)
+    pub fn restore(&self) -> Result<Vm> {
+        Vm::restore_ram_snapshot(self)
     }
 
     /// Save this live-RAM checkpoint to a gzip-compressed `.ukram` file on disk.
@@ -340,7 +324,6 @@ impl RamSnapshot {
             vsock_init: self.vsock_init,
             distro: self.base_config.distro.clone(),
             disk: self.disk.as_ref().map(DiskOverlay::index),
-            vmi_offsets: self.vmi_offsets,
             run_meta: self.pages.iter().map(|(off, b)| (*off, b.len())).collect(),
         };
         header.validate_pages()?;
@@ -465,7 +448,6 @@ impl RamSnapshot {
         };
         Ok(Self {
             base_config,
-            vmi_offsets: header.vmi_offsets,
             memory_bytes: header.memory_bytes,
             monotonic_ns: header.monotonic_ns,
             vsock_init: header.vsock_init,
@@ -612,9 +594,6 @@ struct VmState {
     initrd: Arc<Vec<u8>>,
     disks: Vec<BlockDevice>,
     forward_console: bool,
-    console_clients: Mutex<Vec<(u64, std::net::TcpStream)>>,
-    time_warp: bool,
-    virtual_offset_ns: AtomicU64,
     vm_deadline: Option<Instant>,
     ram_restore: bool,
     pending_snapshot: Mutex<Option<mpsc::SyncSender<Result<CapturedRam>>>>,
@@ -634,9 +613,6 @@ struct VmState {
 
     // Subsystems
     vsock: Mutex<Option<Arc<VsockHost>>>,
-    pause: Arc<PauseController>,
-    monitor: Arc<Monitor>,
-    vmi: Arc<VmiTracker>,
     last_monotonic_ns: AtomicU64,
 
     // Shutdown coordination
@@ -822,24 +798,18 @@ impl VmState {
     }
 
     fn monotonic_ns(&self) -> u64 {
-        let paused = self.pause.paused_ns();
-        let warp = self.virtual_offset_ns.load(Ordering::Relaxed);
         let raw = self
             .monotonic_base_ns
-            .saturating_add(self.boot_instant.elapsed().as_nanos() as u64)
-            .saturating_sub(paused)
-            .saturating_add(warp);
+            .saturating_add(self.boot_instant.elapsed().as_nanos() as u64);
         let prev = self.last_monotonic_ns.fetch_max(raw, Ordering::Relaxed);
         prev.max(raw)
     }
 
     fn realtime_ns(&self) -> u64 {
-        let warp = self.virtual_offset_ns.load(Ordering::Relaxed);
-        (SystemTime::now()
+        SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_nanos() as u64)
-            .saturating_add(warp)
+            .as_nanos() as u64
     }
 
     fn atomic_word(&self, addr: usize) -> Option<&AtomicU32> {
@@ -890,7 +860,6 @@ impl VmState {
             self.workers.lock().unwrap().take();
             self.spawner.lock().unwrap().take();
             self.exit_code.store(code, Ordering::SeqCst);
-            self.monitor.shutdown();
             if let Some(vsock) = self.vsock.lock().unwrap().as_ref() {
                 vsock.shutdown();
             }
@@ -986,14 +955,12 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
          prev_dead: i32|
          -> Result<i64> {
             let vm = caller.data().vm.clone();
-            if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
+            if vm.exited.load(Ordering::SeqCst) {
                 return Err(format_err!("vm_exited"));
             }
             vm.switches.fetch_add(1, Ordering::Relaxed);
             let cpu_id = caller.data().cpu_id;
             let cpu = &vm.cpus[cpu_id];
-            vm.vmi
-                .on_cpu_switch(cpu_id, prev, next, prev_dead, &vm.monitor);
 
             let handles = caller
                 .data()
@@ -1047,7 +1014,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let rx = my_rx.unwrap();
             match rx.recv() {
                 Ok(msg) => {
-                    if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
+                    if vm.exited.load(Ordering::SeqCst) {
                         return Err(format_err!("vm_exited"));
                     }
                     handles.restore_caller(&mut caller, msg.globals);
@@ -1411,11 +1378,6 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             vm.mem_read(header.start, &mut pkt[..h]);
             if !data.is_empty() {
                 vm.mem_read(data.start, &mut pkt[h..]);
-            }
-            let dst_port = u32::from_le_bytes(pkt[20..24].try_into().unwrap());
-            if dst_port == P9_VSOCK_PORT {
-                vm.vmi
-                    .record_p9_tx_on_cpu(caller.data().cpu_id, &vm.monitor);
             }
             vsock.driver_send(&pkt)
         },
@@ -1798,26 +1760,12 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 if len == 0 {
                     continue;
                 }
-                let has_tcp_console = !vm.console_clients.lock().unwrap().is_empty();
-                if vm.forward_console || has_tcp_console {
+                if vm.forward_console {
                     chunk.resize(len, 0);
                     vm.mem_read(range.start, &mut chunk);
-                    if vm.forward_console {
-                        let mut err = std::io::stderr().lock();
-                        let _ = err.write_all(&chunk);
-                        let _ = err.flush();
-                    }
-                    if has_tcp_console {
-                        let mut clients = vm.console_clients.lock().unwrap();
-                        clients.retain_mut(|(_, stream)| {
-                            if stream.write_all(&chunk).is_ok() {
-                                true
-                            } else {
-                                let _ = stream.shutdown(std::net::Shutdown::Both);
-                                false
-                            }
-                        });
-                    }
+                    let mut err = std::io::stderr().lock();
+                    let _ = err.write_all(&chunk);
+                    let _ = err.flush();
                 }
             }
             vm.mem_write_u32(nwritten as usize, total as u32);
@@ -2005,7 +1953,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
          nevents: u32|
          -> Result<i32> {
             let vm = &caller.data().vm;
-            if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
+            if vm.exited.load(Ordering::SeqCst) {
                 return Err(format_err!("vm_exited"));
             }
             if !(1..=1024).contains(&nsubs) {
@@ -2099,49 +2047,19 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                         min_wait_ns = min_wait_ns.min(s.deadline.saturating_sub(now));
                     }
                 }
-                let warp_start = (vm.time_warp && min_wait_ns != u64::MAX).then(Instant::now);
-                let wait = if warp_start.is_some() {
-                    // Linux can divide a long sleep into thousands of short timers.
-                    // Check IRQs on every poll, but yield to host I/O once per
-                    // 100 ms of skipped guest time instead of sleeping on every tick.
-                    const IO_INTERVAL_NS: u64 = 100_000_000;
-                    let offset = vm.virtual_offset_ns.load(Ordering::Relaxed);
-                    if min_wait_ns >= IO_INTERVAL_NS - offset % IO_INTERVAL_NS {
-                        Duration::from_nanos(min_wait_ns.min(1_000_000))
-                    } else {
-                        Duration::ZERO
-                    }
-                } else {
-                    Duration::from_nanos(min_wait_ns.min(50_000_000))
-                };
+                let wait = Duration::from_nanos(min_wait_ns.min(50_000_000));
                 let addr = vm.irq_addr.load(Ordering::Acquire);
-                let timed_out = if wait.is_zero() {
-                    true
-                } else if addr != 0 {
+                if addr != 0 {
                     // Devices and other CPUs wake CPU 0 on the same IRQ word.
-                    vm.wait32(caller.data().cpu_id, addr as u64, 0, Some(wait))?
-                        == wasmtime::WaitResult::TimedOut as i32
+                    vm.wait32(caller.data().cpu_id, addr as u64, 0, Some(wait))?;
                 } else {
                     std::thread::sleep(wait);
-                    true
-                };
-                let stdin_len = vm.wake_mu.lock().unwrap().len();
-                if let Some(start) = warp_start
-                    && timed_out
-                    && stdin_len == 0
-                    && vm
-                        .atomic_word(addr)
-                        .is_some_and(|word| word.load(Ordering::SeqCst) == 0)
-                    && !vm.exited.load(Ordering::SeqCst)
-                {
-                    let remaining = min_wait_ns.saturating_sub(start.elapsed().as_nanos() as u64);
-                    vm.virtual_offset_ns
-                        .fetch_add(remaining.min(10_000_000_000), Ordering::Relaxed);
                 }
+                let stdin_len = vm.wake_mu.lock().unwrap().len();
                 events = collect_ready(stdin_len);
             }
 
-            if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
+            if vm.exited.load(Ordering::SeqCst) {
                 return Err(format_err!("vm_exited"));
             }
 
@@ -2163,7 +2081,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "sched_yield",
         |caller: Caller<'_, TaskStore>| -> Result<i32> {
             let vm = &caller.data().vm;
-            if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
+            if vm.exited.load(Ordering::SeqCst) {
                 return Err(format_err!("vm_exited"));
             }
             Ok(ESUCCESS)
@@ -2209,9 +2127,6 @@ fn instantiate_for_task(
     store.epoch_deadline_callback(|store_ctx| {
         let vm = &store_ctx.data().vm;
         if vm.exited.load(Ordering::SeqCst) {
-            return Err(format_err!("vm_exited"));
-        }
-        if !vm.pause.wait_if_paused() {
             return Err(format_err!("vm_exited"));
         }
         if let Some(dl) = vm.vm_deadline
@@ -2386,8 +2301,6 @@ pub struct Vm {
     state: Arc<VmState>,
     vsock: Arc<VsockHost>,
     p9: Arc<P9Server>,
-    monitor: Arc<Monitor>,
-    vmi: Arc<VmiTracker>,
     boot_config: VmConfig,
     sandbox_status: SandboxStatus,
     timings: BootTimings,
@@ -2409,15 +2322,8 @@ impl Vm {
 
     /// Restore a live Linux VM from a [`RamSnapshot`] via `kw_resume`, skipping Linux kernel boot
     /// and `/init` while preserving `tmpfs`, `/tmp/*`, installed packages in RAM, and running tasks.
-    pub fn restore_ram_snapshot(
-        snap: &RamSnapshot,
-        monitor: Option<MonitorConfig>,
-    ) -> Result<Self> {
-        let mut cfg = snap.base_config.clone();
-        if let Some(m) = monitor {
-            cfg.monitor = m;
-        }
-        Self::boot_internal(cfg, Some(snap))
+    pub fn restore_ram_snapshot(snap: &RamSnapshot) -> Result<Self> {
+        Self::boot_internal(snap.base_config.clone(), Some(snap))
     }
 
     fn boot_internal(cfg: VmConfig, ram_restore: Option<&RamSnapshot>) -> Result<Self> {
@@ -2502,16 +2408,6 @@ impl Vm {
         }
         let memory = SharedMemory::new(&engine, MemoryType::shared(pages, pages))?;
 
-        let pause = PauseController::new(engine.clone());
-        let monitor = Monitor::new(cfg.monitor, pause.clone());
-        let vmi = VmiTracker::new(memory.clone(), memory_bytes);
-        if let Some(snap) = ram_restore
-            && let Some(off) = snap.vmi_offsets
-        {
-            vmi.seed_offsets(off);
-        }
-        monitor.attach_vmi(vmi.clone());
-
         let vm_deadline = cfg
             .vm_timeout
             .map(|d| {
@@ -2537,9 +2433,6 @@ impl Vm {
             initrd: artifacts.initrd,
             disks,
             forward_console: cfg.forward_console,
-            console_clients: Mutex::new(Vec::new()),
-            time_warp: cfg.time_warp,
-            virtual_offset_ns: AtomicU64::new(0),
             vm_deadline,
             ram_restore: ram_restore.is_some(),
             pending_snapshot: Mutex::new(None),
@@ -2556,9 +2449,6 @@ impl Vm {
             wake_mu: Mutex::new(VecDeque::new()),
             open_files: Mutex::new(HashMap::new()),
             vsock: Mutex::new(None),
-            pause,
-            monitor: monitor.clone(),
-            vmi: vmi.clone(),
             last_monotonic_ns: AtomicU64::new(ram_restore.map(|s| s.monotonic_ns).unwrap_or(0)),
             workers: Mutex::new(Some(Arc::new(workers))),
             workers_done: Mutex::new(workers_done),
@@ -2576,104 +2466,6 @@ impl Vm {
             }
         }
 
-        // Optional TCP console bridge (`--tcp-console 127.0.0.1:2323`), bound before Landlock
-        if let Some(bind_addr) = &cfg.tcp_console {
-            let listener = std::net::TcpListener::bind(bind_addr)
-                .with_context(|| format!("bind tcp_console on {bind_addr}"))?;
-            listener.set_nonblocking(true)?;
-            let st_con = Arc::downgrade(&state);
-            let active_clients = Arc::new(AtomicUsize::new(0));
-            let next_client_id = Arc::new(AtomicU64::new(1));
-            std::thread::Builder::new()
-                .name("unkernel-tcp-console".into())
-                .spawn(move || {
-                    use std::io::Read;
-                    struct ClientGuard {
-                        active: Arc<AtomicUsize>,
-                        state: std::sync::Weak<VmState>,
-                        id: u64,
-                    }
-                    impl Drop for ClientGuard {
-                        fn drop(&mut self) {
-                            self.active.fetch_sub(1, Ordering::AcqRel);
-                            if let Some(st) = self.state.upgrade() {
-                                st.console_clients
-                                    .lock()
-                                    .unwrap()
-                                    .retain(|(cid, _)| *cid != self.id);
-                            }
-                        }
-                    }
-
-                    while let Some(st) = st_con.upgrade() {
-                        if st.exited.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        match listener.accept() {
-                            Ok((mut stream, _)) => {
-                                // Enforce concurrent client cap.
-                                let prev = active_clients.fetch_add(1, Ordering::AcqRel);
-                                if prev >= MAX_TCP_CONSOLE_CLIENTS {
-                                    active_clients.fetch_sub(1, Ordering::AcqRel);
-                                    drop(stream);
-                                    continue;
-                                }
-                                let client_id = next_client_id.fetch_add(1, Ordering::Relaxed);
-                                let _ = stream.set_nonblocking(false);
-                                let _ = stream.set_read_timeout(Some(TCP_CONSOLE_READ_TIMEOUT));
-                                if let Ok(writer) = stream.try_clone() {
-                                    let _ =
-                                        writer.set_write_timeout(Some(TCP_CONSOLE_WRITE_TIMEOUT));
-                                    st.console_clients.lock().unwrap().push((client_id, writer));
-                                }
-                                let guard = ClientGuard {
-                                    active: Arc::clone(&active_clients),
-                                    state: Arc::downgrade(&st),
-                                    id: client_id,
-                                };
-                                let st_rx = Arc::downgrade(&st);
-                                if std::thread::Builder::new()
-                                    .name("unkernel-tcp-console-rx".into())
-                                    .spawn(move || {
-                                        let _guard = guard;
-                                        let mut buf = [0u8; 1024];
-                                        loop {
-                                            let Some(st_live) = st_rx.upgrade() else {
-                                                break;
-                                            };
-                                            if st_live.exited.load(Ordering::SeqCst) {
-                                                break;
-                                            }
-                                            match stream.read(&mut buf) {
-                                                Ok(0) => break,
-                                                Ok(n) => st_live.push_console_input(&buf[..n]),
-                                                Err(ref e)
-                                                    if e.kind()
-                                                        == std::io::ErrorKind::WouldBlock
-                                                        || e.kind()
-                                                            == std::io::ErrorKind::TimedOut =>
-                                                {
-                                                    continue;
-                                                }
-                                                Err(_) => break,
-                                            }
-                                        }
-                                    })
-                                    .is_err()
-                                {
-                                    // ClientGuard drops immediately if thread spawn fails.
-                                }
-                            }
-                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(Duration::from_millis(25));
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                })
-                .ok();
-        }
-
         let vsock = VsockHost::new(state.irq_callback(IRQ_VSOCK_BIT));
         if let Some(snap) = ram_restore
             && let Some((cid, rx_max)) = snap.vsock_init
@@ -2682,7 +2474,7 @@ impl Vm {
         }
         *state.vsock.lock().unwrap() = Some(vsock.clone());
 
-        let p9 = P9Server::attach(&vsock, Some(monitor.clone()));
+        let p9 = P9Server::attach(&vsock);
 
         // Apply optional Linux Landlock self-sandboxing inside a dedicated per-VM worker-spawner
         // thread so all vCPU/boot/epoch workers inherit confinement while leaving the caller thread
@@ -2797,35 +2589,31 @@ impl Vm {
             .context("boot instance failed to initialize")
             .inspect_err(|_| state.stop_workers(1))?;
 
-        // Wait for guest kwtty readiness by running `true` (skip for non-Linux kernels like FreeBSD
-        // that boot directly to serial/TCP console without kwbox/kwtty).
-        let is_freebsd = cfg.distro.as_deref() == Some("freebsd");
-        if !is_freebsd {
-            // On SMP, Linux may continue booting after a CPU bring-up failure.
-            // Verify the actual online set in the same kwtty readiness round trip.
-            let mut ready_probe = if cfg.cpus > 1 {
-                ExecOptions::new("cat", ["/sys/devices/system/cpu/online"])
-            } else {
-                ExecOptions::new("true", Vec::<String>::new())
-            };
-            ready_probe.timeout_ms = Some(
-                cfg.vm_timeout
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(30_000),
-            );
-            let probe = exec_subprocess(&vsock, &ready_probe)
-                .context("guest failed to reach kwtty readiness")
-                .inspect_err(|_| state.stop_workers(1))?;
-            if cfg.cpus > 1 {
-                let online = probe.stdout_lossy();
-                if probe.exit_code != Some(0) || online.trim() != format!("0-{}", cfg.cpus - 1) {
-                    state.stop_workers(1);
-                    bail!(
-                        "requested {} vCPUs, Linux reports online CPUs {:?}. Check guest RAM and SMP kernel support",
-                        cfg.cpus,
-                        online.trim()
-                    );
-                }
+        // Wait for guest kwtty readiness by running `true`.
+        // On SMP, Linux may continue booting after a CPU bring-up failure.
+        // Verify the actual online set in the same kwtty readiness round trip.
+        let mut ready_probe = if cfg.cpus > 1 {
+            ExecOptions::new("cat", ["/sys/devices/system/cpu/online"])
+        } else {
+            ExecOptions::new("true", Vec::<String>::new())
+        };
+        ready_probe.timeout_ms = Some(
+            cfg.vm_timeout
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(30_000),
+        );
+        let probe = exec_subprocess(&vsock, &ready_probe)
+            .context("guest failed to reach kwtty readiness")
+            .inspect_err(|_| state.stop_workers(1))?;
+        if cfg.cpus > 1 {
+            let online = probe.stdout_lossy();
+            if probe.exit_code != Some(0) || online.trim() != format!("0-{}", cfg.cpus - 1) {
+                state.stop_workers(1);
+                bail!(
+                    "requested {} vCPUs, Linux reports online CPUs {:?}. Check guest RAM and SMP kernel support",
+                    cfg.cpus,
+                    online.trim()
+                );
             }
         }
         let ready_ms = t_boot.elapsed().as_millis() as u64;
@@ -2852,10 +2640,6 @@ impl Vm {
             }
         }
 
-        // Auto-calibrate Level-3 VMI task_struct offsets directly from SharedMemory once boot +
-        // initial mounts have settled so boot-time helper processes don't spam proc.exec events.
-        let _ = vmi.calibrate();
-
         let timings = BootTimings {
             cpus: cfg.cpus,
             module_load_ms,
@@ -2869,8 +2653,6 @@ impl Vm {
             state,
             vsock,
             p9,
-            monitor,
-            vmi,
             boot_config,
             sandbox_status,
             timings,
@@ -2955,7 +2737,6 @@ impl Vm {
                 Ok(Ok(captured)) => {
                     return Ok(RamSnapshot {
                         base_config: self.boot_config.clone(),
-                        vmi_offsets: self.vmi.offsets(),
                         memory_bytes: captured.memory_bytes,
                         monotonic_ns: captured.monotonic_ns,
                         vsock_init: self.vsock.driver_params(),
@@ -3028,30 +2809,13 @@ impl Vm {
     /// unmodified host directory contents and invalidating guest VFS dentries/page caches.
     pub fn discard_workspace(&self, guest_path: &str) -> Result<()> {
         self.p9.discard_workspace(guest_path)?;
-        if !self.is_paused() && !self.state.exited.load(Ordering::SeqCst) {
+        if !self.state.exited.load(Ordering::SeqCst) {
             let mut opts = ExecOptions::shell("echo 3 > /proc/sys/vm/drop_caches");
             opts.user = Some("root".to_string());
             opts.timeout_ms = Some(3_000);
             let _ = exec_subprocess(&self.vsock, &opts);
         }
         Ok(())
-    }
-
-    /// List live guest Linux processes via untamperable host-side `SharedMemory` VMI.
-    ///
-    /// Works even while the VM is completely frozen via [`Vm::pause`].
-    pub fn active_processes(&self) -> Vec<ProcInfo> {
-        self.vmi.active_processes()
-    }
-
-    /// Return the guest Linux process scheduled on CPU 0 via host-side VMI (if calibrated).
-    pub fn current_process(&self) -> Option<ProcInfo> {
-        self.vmi.current_proc()
-    }
-
-    /// Return the dynamically auto-calibrated Linux `task_struct` offsets (if calibration succeeded).
-    pub fn vmi_offsets(&self) -> Option<TaskStructOffsets> {
-        self.vmi.offsets()
     }
 
     /// Attach an interactive PTY shell to host stdin/stdout.
@@ -3095,43 +2859,8 @@ impl Vm {
         self.state.timed_out.load(Ordering::SeqCst)
     }
 
-    /// Freeze the entire guest Linux VM immediately via Wasmtime epoch interruption
-    /// (also pauses guest monotonic time). Returns `true` if transitioned running -> paused.
-    pub fn pause(&self) -> bool {
-        self.monitor.pause_vm("host_request")
-    }
-
-    /// Resume a previously paused guest Linux VM. Returns `Some(paused_ms)` if transitioned
-    /// paused -> running.
-    pub fn resume(&self) -> Option<u64> {
-        self.monitor.resume_vm()
-    }
-
-    /// Whether the guest Linux VM is currently frozen.
-    pub fn is_paused(&self) -> bool {
-        self.monitor.pause_controller().is_paused()
-    }
-
-    /// Snapshot pending interactive approval requests currently waiting on host judgment.
-    pub fn pending_approvals(&self) -> Vec<ApprovalRequest> {
-        self.monitor.pending_approvals()
-    }
-
-    /// Resolve a pending approval request by `approval_id`.
-    pub fn resolve_approval(&self, approval_id: u64, decision: ApprovalDecision) -> bool {
-        self.monitor.resolve_approval(approval_id, decision)
-    }
-
-    /// Access the underlying host [`Monitor`] for advanced telemetry/approval integration.
-    pub fn monitor(&self) -> &Arc<Monitor> {
-        &self.monitor
-    }
-
     /// Gracefully power off the guest Linux kernel and flush persistent disks.
     pub fn shutdown(&self) {
-        if self.is_paused() || !self.monitor.pending_approvals().is_empty() {
-            self.state.trigger_exit(0);
-        }
         if !self.state.exited.load(Ordering::SeqCst) {
             let has_writable_disk = self.state.disks.iter().any(|d| !d.read_only);
             let mut opts = if has_writable_disk {
@@ -3151,9 +2880,6 @@ impl Vm {
         }
         self.state.stop_workers(0);
         self.vsock.wait_handlers(Duration::from_millis(500));
-        for (_, stream) in self.state.console_clients.lock().unwrap().drain(..) {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-        }
         for d in &self.state.disks {
             let _ = d.flush();
         }
@@ -3214,7 +2940,6 @@ mod tests {
         let path = temp.path().join("small.ukram");
         let snap = RamSnapshot {
             base_config: VmConfig::default(),
-            vmi_offsets: None,
             memory_bytes: 48 << 20,
             monotonic_ns: 0,
             vsock_init: None,
@@ -3239,16 +2964,13 @@ mod tests {
         if !cached.join("unkernel.wasm").is_file() || !cached.join("alpine.erofs").is_file() {
             return Ok(());
         }
-        for (cpus, paused) in [(1, false), (2, false), (2, true)] {
+        for cpus in [1, 2] {
             let vm = Vm::boot(VmConfig {
                 offline: true,
                 cpus,
                 ..VmConfig::default()
             })?;
             let state = Arc::downgrade(&vm.state);
-            if paused {
-                assert!(vm.pause());
-            }
             vm.shutdown();
             drop(vm);
             assert!(
@@ -3327,7 +3049,6 @@ mod tests {
                 memory_mib: 512,
                 ..VmConfig::default()
             },
-            vmi_offsets: None,
             memory_bytes: 512 << 20,
             monotonic_ns: 0,
             vsock_init: None,
@@ -3358,9 +3079,6 @@ mod tests {
     fn mem_read_aligned_bulk_and_console_stdin_cap() -> Result<()> {
         let engine = shared_engine()?;
         let memory = SharedMemory::new(&engine, MemoryType::shared(2, 2))?;
-        let pause = PauseController::new(engine.clone());
-        let monitor = Monitor::new(MonitorConfig::default(), pause.clone());
-        let vmi = VmiTracker::new(memory.clone(), 2 * 65536);
         let (workers, workers_done) = mpsc::channel();
         let state = VmState {
             engine: engine.clone(),
@@ -3374,9 +3092,6 @@ mod tests {
             initrd: Arc::new(Vec::new()),
             disks: Vec::new(),
             forward_console: false,
-            console_clients: Mutex::new(Vec::new()),
-            time_warp: false,
-            virtual_offset_ns: AtomicU64::new(0),
             vm_deadline: None,
             ram_restore: false,
             pending_snapshot: Mutex::new(None),
@@ -3386,9 +3101,6 @@ mod tests {
             wake_mu: Mutex::new(VecDeque::new()),
             open_files: Mutex::new(HashMap::new()),
             vsock: Mutex::new(None),
-            pause,
-            monitor,
-            vmi,
             last_monotonic_ns: AtomicU64::new(0),
             workers: Mutex::new(Some(Arc::new(workers))),
             workers_done: Mutex::new(workers_done),

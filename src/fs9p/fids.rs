@@ -124,7 +124,6 @@ mod tests {
             can_write: false,
             invalidated: false,
             dir_entries: None,
-            write_approved: false,
         }
     }
 
