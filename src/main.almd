@@ -3,7 +3,6 @@
 // native/host.rs runs the guest beside this. What the guest asks of the
 // directories it was given comes here, one frame at a time, and src/share.almd
 // answers it.
-import process
 import self.share
 
 @extern(rs, "host", "gh_start")
@@ -20,6 +19,11 @@ fn gh_taken(share: Int) -> Int
 
 @extern(rs, "host", "gh_answer")
 fn gh_answer(connection: Int, frame: Bytes) -> Int
+
+// Ends the program. `process.exit` with a code that is not a literal needs a
+// permission that `almide check` refuses (almide/almide#5225).
+@extern(rs, "host", "gh_exit")
+fn gh_exit(code: Int) -> Int
 
 let ATTACH = 104
 
@@ -54,5 +58,5 @@ effect fn main() -> Unit = {
       let _ = gh_answer(who, answer)
     }
   }
-  process.exit(code ?? 1)
+  let _ = gh_exit(code ?? 1)
 }

@@ -74,6 +74,11 @@ jobs:
           key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/host/cache.rs') }}
       - run: bash scripts/install-almide.sh
       - run: mkdir -p target && .tools/almide/almide build src/main.almd --release -o target/nautra-linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nautra-linux-${{ matrix.os }}
+          path: target/nautra-linux
+          retention-days: 3
       - run: .tools/almide/almide test src/
       - run: target/nautra-linux fetch
       - run: cargo test --release --locked

@@ -59,3 +59,7 @@ pub fn gh_taken(share: i64) -> i64 {
 pub fn gh_answer(connection: i64, frame: &[u8]) -> i64 {
     shares::answer(connection, frame)
 }
+
+pub fn gh_exit(code: i64) -> i64 {
+    std::process::exit(code as i32)
+}

@@ -7,7 +7,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Aid-On/nautra-linux"
 
 [permissions]
-allow = ["Abort"]
+allow = []
 native = ["."]
 
 [permissions.test]
