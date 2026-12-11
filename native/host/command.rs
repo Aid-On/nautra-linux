@@ -62,7 +62,7 @@ struct Machine {
     #[arg(long)]
     disk_ro: bool,
 
-    /// Keep what is written to --disk in memory, and drop it at the end
+    /// Keep what is written to --disk beside it, up to 8 GiB, and drop it at the end
     #[arg(long)]
     disk_snapshot: bool,
 

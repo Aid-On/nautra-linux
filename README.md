@@ -17,8 +17,10 @@ Nautra, use that.
 
 It is becoming a program in [Almide](https://github.com/almide/almide), a
 part at a time. Done are the command's entry (`src/main.almd`) and shared
-directories (`src/share.almd`). Next are the disk and the pipe to the guest,
-and last the kernel's host. What is not moved yet is in `native/`.
+directories (`src/share.almd`). Next is the pipe to the guest, and last the
+kernel's host. The disk stays with the kernel's host: a read takes 12 µs with
+everything the guest does for it, asking Almide from another thread would add
+as much again, and there is little to decide. What is not moved yet is in `native/`.
 
 ## Building
 

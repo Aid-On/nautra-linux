@@ -142,6 +142,42 @@ fn several_directories_are_shared_at_once() {
 }
 
 #[test]
+fn a_guest_may_write_as_much_as_its_disk_says_is_free() {
+    let dir = TempDir::new().unwrap();
+    let disk = dir.path().join("disk.ext4");
+    let run = |snapshot: &[&str], script: &str| {
+        let ended = program()
+            .args(["exec", "--offline", "-u", "root", "--disk"])
+            .arg(&disk)
+            .args(snapshot)
+            .args(["--", "sh", "-c", script])
+            .output()
+            .unwrap();
+        let said = [ended.stdout, ended.stderr].concat();
+        (
+            ended.status.code(),
+            String::from_utf8_lossy(&said).into_owned(),
+        )
+    };
+    assert_eq!(
+        run(&[], "echo kept > /data/small && sync"),
+        (Some(0), String::new())
+    );
+    let write = "dd if=/dev/urandom of=/data/large bs=1M count=600 2>/dev/null && sync && echo 3 > /proc/sys/vm/drop_caches && dd if=/data/large of=/dev/null bs=1M 2>/dev/null && stat -c %s /data/large && cat /data/small";
+    assert_eq!(
+        run(&["--disk-snapshot"], write),
+        (Some(0), "629145600\nkept\n".into())
+    );
+    assert_eq!(
+        run(
+            &["--disk-snapshot"],
+            "ls /data/large 2>/dev/null; cat /data/small"
+        ),
+        (Some(0), "kept\n".into())
+    );
+}
+
+#[test]
 fn the_exit_code_is_the_guests() {
     let ended = program()
         .args(["exec", "--offline", "--", "sh", "-c", "exit 7"])

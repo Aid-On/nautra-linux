@@ -2303,8 +2303,12 @@ impl Vm {
                 }
                 create_disk_from_kwsparse(data_path, &artifacts.datadisk_template)?;
             }
-            let disk =
-                BlockDevice::open_data_disk(data_path, cfg.data_disk_ro, cfg.data_disk_snapshot)?;
+            let disk = BlockDevice::open_data_disk(
+                data_path,
+                cfg.data_disk_ro,
+                cfg.data_disk_snapshot,
+                &cache_root,
+            )?;
             if let Some(overlay) = ram_restore.and_then(|snap| snap.disk.as_ref()) {
                 disk.put_back(overlay)?;
             }
