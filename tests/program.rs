@@ -317,7 +317,7 @@ fn a_program_that_waits_in_a_checkpoint_is_joined() {
             .args(arguments)
             .arg(&file)
             .args(match arguments[0] {
-                "join" => &["--port", "900"][..],
+                "join" => &["--port", "9000"][..],
                 _ => &["--", "sh", "-c", WAITS][..],
             })
             .stdin(Stdio::piped())
@@ -329,7 +329,7 @@ fn a_program_that_waits_in_a_checkpoint_is_joined() {
         started.wait_with_output().unwrap()
     };
     const WAITS: &str = "cat > /tmp/given; mkfifo /tmp/back; \
-        (kwbox vsock listen 900 < /tmp/back | (cat /tmp/given; tr a-z A-Z) > /tmp/back) \
+        (kwbox vsock listen 9000 < /tmp/back | (cat /tmp/given; head -n 1 | tr a-z A-Z; sleep 0.2; pkill -f 'listen 9000') > /tmp/back) \
         > /dev/null 2>&1 < /dev/null & sleep 0.2";
     let made = with_input(&["checkpoint", "--offline", "--stdin", "-o"], b"given\n");
     let said = String::from_utf8_lossy(&made.stderr);
