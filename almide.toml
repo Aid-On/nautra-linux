@@ -1,6 +1,6 @@
 [package]
 name = "nautra_linux"
-version = "0.13.0"
+version = "0.14.0"
 almide = "0.71.1"
 description = "Boots Linux compiled to WebAssembly, for nautra run --linux"
 license = "MIT OR Apache-2.0"

@@ -10,7 +10,7 @@ use wasmtime::{bail, Result};
 #[derive(Parser, Debug)]
 #[command(
     name = "nautra-linux",
-    version = "0.13.0",
+    version = "0.14.0",
     about = "Boots Linux compiled to WebAssembly, for nautra run --linux"
 )]
 struct Cli {
