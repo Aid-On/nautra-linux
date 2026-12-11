@@ -1,0 +1,113 @@
+name: Release
+
+# A tag `vX.Y.Z` builds the program for every platform it is released for, runs
+# the tests against each on the machine that built it, and publishes them. A
+# pull request that touches this file does the same and publishes nothing.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/third-party.py
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The Linux programs are linked statically, against musl, so they
+          # need nothing of the system they are run on, as Nautra's do.
+          - os: ubuntu-24.04
+            target: linux-x86_64
+            triple: x86_64-unknown-linux-musl
+            link: --target linux-musl
+          - os: ubuntu-24.04-arm
+            target: linux-aarch64
+            triple: aarch64-unknown-linux-musl
+            link: --target linux-musl
+          - os: macos-latest
+            target: macos-aarch64
+            triple: aarch64-apple-darwin
+            link: ""
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      NAUTRA_LINUX: ${{ github.workspace }}/target/nautra-linux
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: The tag is the version in the source
+        if: env.PUBLISH == 'true'
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for file in almide.toml Cargo.toml; do
+            grep -q "^version = \"$version\"$" "$file" || { echo "$file does not say version $version"; exit 1; }
+          done
+      - name: Rust 1.97 or newer
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.triple }}
+      - name: A C compiler for musl
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - run: bash scripts/install-almide.sh
+      # `portable` is for any x86-64 CPU; --release alone assumes one with AVX2.
+      - run: mkdir -p target && .tools/almide/almide build src/main.almd --release --target-cpu portable ${{ matrix.link }} -o target/nautra-linux
+      - name: The Linux program is linked against nothing
+        if: runner.os == 'Linux'
+        run: |
+          needed=$(readelf -d target/nautra-linux | grep NEEDED || true)
+          echo "needs: ${needed:-nothing}"
+          test -z "$needed"
+      # What is tested is the file that ships.
+      - run: strip target/nautra-linux
+      - run: target/nautra-linux fetch
+      - run: cargo test --release --locked
+      - name: Package
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' almide.toml | head -1)
+          name="nautra-linux-v$version-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          python3 scripts/third-party.py ${{ matrix.triple }} > "dist/$name/THIRD-PARTY.txt"
+          cp target/nautra-linux README.md LICENSE-MIT LICENSE-APACHE NOTICE "dist/$name/"
+          COPYFILE_DISABLE=1 tar -czf "dist/$name.tar.gz" -C dist "$name"
+          (cd dist && shasum -a 256 "$name.tar.gz" | tee "$name.tar.gz.sha256" && shasum -a 256 "$name/nautra-linux")
+          wc -c "dist/$name/nautra-linux" "dist/$name/THIRD-PARTY.txt" "dist/$name.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz*
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "nautra-linux ${GITHUB_REF_NAME#v}" --generate-notes
