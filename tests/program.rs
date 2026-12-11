@@ -191,6 +191,23 @@ fn a_command_may_take_longer_than_half_a_minute() {
     );
 }
 
+/// Much of it is compiled, by threads that may be at work still when the guest ends.
+#[test]
+fn a_guest_that_computes_ends_as_one_that_does_not() {
+    let script = "head -c 300000 /dev/urandom > /tmp/a; for i in 1 2 3; do \
+         gzip -c /tmp/a | gunzip | sha256sum; od -An -tx1 /tmp/a | sort | md5sum; \
+         awk 'BEGIN { for (i = 0; i < 100000; i++) s += i % 7; print s }'; \
+         done > /dev/null; bzip2 -c /tmp/a | wc -c > /dev/null; exit 5";
+    for _ in 0..3 {
+        let ended = program()
+            .args(["exec", "--offline", "--", "sh", "-c", script])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ended.stderr);
+        assert_eq!(ended.status.code(), Some(5), "{:?} {said}", ended.status);
+    }
+}
+
 #[test]
 fn the_exit_code_is_the_guests() {
     let ended = program()

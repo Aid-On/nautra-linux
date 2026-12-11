@@ -1,10 +1,11 @@
 use crate::host::cache::{default_cache_dir, prepare_artifacts_for_cpus, KernelCacheMode};
+use crate::host::vm::shared_engine;
 use crate::host::{ExecOptions, MountSpec, RamSnapshot, Vm, VmConfig};
 use clap::{Args, Parser, Subcommand};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use wasmtime::{bail, Config, Engine, Result};
+use wasmtime::{bail, Result};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -251,12 +252,7 @@ pub(super) fn run() -> i32 {
 }
 
 fn fetch(machine: &Machine) -> Result<i32> {
-    let mut config = Config::new();
-    config.wasm_threads(true);
-    config.shared_memory(true);
-    config.wasm_simd(true);
-    config.epoch_interruption(true);
-    let engine = Engine::new(&config)?;
+    let engine = shared_engine()?;
     let defaults = VmConfig::default();
     let made = prepare_artifacts_for_cpus(
         &engine,
