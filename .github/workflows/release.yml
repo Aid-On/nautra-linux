@@ -82,11 +82,12 @@ jobs:
       - run: cargo test --release --locked
       - name: Package
         run: |
-          name="nautra-linux-${{ matrix.target }}"
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' almide.toml | head -1)
+          name="nautra-linux-v$version-${{ matrix.target }}"
           mkdir -p "dist/$name"
           python3 scripts/third-party.py ${{ matrix.triple }} > "dist/$name/THIRD-PARTY.txt"
           cp target/nautra-linux README.md LICENSE-MIT LICENSE-APACHE NOTICE "dist/$name/"
-          tar -czf "dist/$name.tar.gz" -C dist "$name"
+          COPYFILE_DISABLE=1 tar -czf "dist/$name.tar.gz" -C dist "$name"
           (cd dist && shasum -a 256 "$name.tar.gz" "$name/nautra-linux" | tee "$name.tar.gz.sha256")
           wc -c "dist/$name/nautra-linux" "dist/$name/THIRD-PARTY.txt" "dist/$name.tar.gz"
       - uses: actions/upload-artifact@v4
