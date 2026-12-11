@@ -3,6 +3,7 @@ use crate::host::{ExecOptions, MountSpec, RamSnapshot, Vm, VmConfig};
 use clap::{Args, Parser, Subcommand};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use wasmtime::{bail, Config, Engine, Result};
 
 #[derive(Parser, Debug)]
@@ -69,6 +70,10 @@ struct Machine {
     /// Show the kernel's own messages on standard error
     #[arg(long)]
     console: bool,
+
+    /// Say on standard error how long the start took, and its parts
+    #[arg(long)]
+    times: bool,
 }
 
 impl Machine {
@@ -98,11 +103,24 @@ impl Machine {
     /// Boots, or goes on from a checkpoint.
     fn start(&self, from: Option<&Path>) -> Result<Vm> {
         let config = self.config()?;
-        let Some(from) = from else {
-            return Vm::boot(config);
+        let begun = Instant::now();
+        let vm = match from {
+            None => Vm::boot(config)?,
+            Some(from) => {
+                self.must_have_the_pinned_kernel()?;
+                RamSnapshot::load_with_config(from, &config)?.restore()?
+            }
         };
-        self.must_have_the_pinned_kernel()?;
-        RamSnapshot::load_with_config(from, &config)?.restore()
+        if self.times {
+            let parts = vm.timings();
+            eprintln!(
+                "nautra-linux: started in {} ms: {} for the kernel's code, {} until the guest answered",
+                begun.elapsed().as_millis(),
+                parts.module_load_ms,
+                parts.ready_ms
+            );
+        }
+        Ok(vm)
     }
 
     fn must_have_the_pinned_kernel(&self) -> Result<()> {

@@ -2235,6 +2235,9 @@ fn load_cached_artifacts(
     Ok((entry, load_ms))
 }
 
+/// How long the guest may take at its end to write what it holds to a disk that stays.
+const MOST_TO_WRITE: Duration = Duration::from_secs(60);
+
 /// A live `unkernel` Linux VM running inside `wasmtime`.
 pub struct Vm {
     state: Arc<VmState>,
@@ -2722,24 +2725,15 @@ impl Vm {
         self.state.timed_out.load(Ordering::SeqCst)
     }
 
-    /// Gracefully power off the guest Linux kernel and flush persistent disks.
+    /// Ends the guest. A disk that stays is first left as one that was unmounted; there is
+    /// nothing to wait for otherwise.
     pub fn shutdown(&self) {
-        if !self.state.exited.load(Ordering::SeqCst) {
-            let has_writable_disk = self.state.disks.iter().any(|d| !d.read_only);
-            let mut opts = if has_writable_disk {
-                ExecOptions::shell("sync; poweroff")
-            } else {
-                ExecOptions::new("poweroff", Vec::<String>::new())
-            };
+        let stays = self.state.disks.iter().any(BlockDevice::keeps_writes);
+        if stays && !self.state.exited.load(Ordering::SeqCst) {
+            let mut opts = ExecOptions::shell("sync; mount -o remount,ro /data");
             opts.user = Some("root".to_string());
-            opts.timeout_ms = Some(if has_writable_disk { 4000 } else { 1500 });
+            opts.timeout_ms = Some(MOST_TO_WRITE.as_millis() as u64);
             let _ = exec_subprocess(&self.vsock, &opts);
-
-            let wait_ms = if has_writable_disk { 3000 } else { 800 };
-            let wait_until = Instant::now() + Duration::from_millis(wait_ms);
-            while !self.state.exited.load(Ordering::SeqCst) && Instant::now() < wait_until {
-                std::thread::sleep(Duration::from_millis(10));
-            }
         }
         self.state.stop_workers(0);
         self.vsock.wait_handlers(Duration::from_millis(500));
