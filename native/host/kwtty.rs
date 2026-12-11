@@ -217,7 +217,7 @@ fn connect_kwtty_retry(vsock: &Arc<VsockHost>, deadline: Instant) -> Result<Vsoc
         match vsock.connect(TTY_PORT, rem) {
             Ok(stream) => return Ok(stream),
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                let sleep_for = Duration::from_millis(15)
+                let sleep_for = Duration::from_millis(1)
                     .min(deadline.saturating_duration_since(Instant::now()));
                 if sleep_for.is_zero() {
                     bail!(

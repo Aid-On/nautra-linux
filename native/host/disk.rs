@@ -2,8 +2,8 @@
 //! overlay disk) and native `KWSPARS1` (optional gzip) sparse disk template unpacker.
 
 use flate2::bufread::GzDecoder;
+use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -383,7 +383,7 @@ impl BlockDevice {
         Ok(DiskIdentity {
             size: self.size,
             read_only: self.read_only,
-            first_block_sha256: Sha256::digest(&first).into(),
+            first_block_sha256: digest(&SHA256, &first).as_ref().try_into()?,
         })
     }
 
@@ -473,8 +473,13 @@ impl BlockDevice {
         }
     }
 
+    /// Whether what a guest writes is in the file after its end.
+    pub(crate) fn keeps_writes(&self) -> bool {
+        !self.read_only && self.cow.is_none()
+    }
+
     pub fn flush(&self) -> std::io::Result<()> {
-        if self.read_only || self.cow.is_some() {
+        if !self.keeps_writes() {
             return Ok(());
         }
         self.file.sync_data()
