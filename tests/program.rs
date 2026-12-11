@@ -443,13 +443,24 @@ fn cli_goes_on_from_a_checkpoint() {
 }
 
 #[test]
-fn a_line_after_nautra_s_own_word_is_read_the_same() {
+fn a_line_after_a_leading_linux_word_is_read_the_same() {
     let ended = program()
-        .args(["__linux", "exec", "--offline", "--", "sh", "-c", "echo here"])
+        .args([
+            "__linux",
+            "exec",
+            "--offline",
+            "--",
+            "sh",
+            "-c",
+            "echo here",
+        ])
         .output()
         .expect("run nautra-linux");
     assert_eq!(
-        (ended.status.code(), String::from_utf8_lossy(&ended.stdout).into_owned()),
+        (
+            ended.status.code(),
+            String::from_utf8_lossy(&ended.stdout).into_owned()
+        ),
         (Some(0), "here\n".to_owned()),
         "{}",
         String::from_utf8_lossy(&ended.stderr)
