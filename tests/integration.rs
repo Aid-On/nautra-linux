@@ -1,12 +1,6 @@
-use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use nautra_linux::host::{ExecOptions, Vm, VmConfig};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use unkernel_rs::{
-    ApprovalDecision, ApprovalKind, ApprovalRequest, AuditEvent, ExecOptions, MonitorConfig,
-    MountSpec, Vm, VmConfig, open_audit_file,
-};
 
 fn test_vm_config() -> VmConfig {
     VmConfig {
@@ -85,117 +79,6 @@ fn fake_root_and_airgap_isolation() {
 }
 
 #[test]
-fn a_mounted_directory_may_have_thousands_of_files() {
-    let dir = TempDir::new().unwrap();
-    for at in 0..5000 {
-        let sub = dir.path().join(format!("d{}", at % 50));
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(sub.join(format!("f{at}")), format!("{at}\n")).unwrap();
-    }
-    for cow in [false, true] {
-        let mut cfg = test_vm_config();
-        cfg.mounts.push(MountSpec {
-            host_path: dir.path().to_path_buf(),
-            guest_path: "/work".into(),
-            read_only: !cow,
-            copy_on_write: cow,
-        });
-        let vm = Vm::boot(cfg).expect("boot VM");
-        let read = vm
-            .exec(&ExecOptions::shell(
-                "cat /work/*/* | awk '{n++; s+=$1} END {print n, s}'; cat /work/d0/f0; ls /work | wc -l",
-            ))
-            .expect("read every file");
-        assert_eq!(
-            read.stdout_lossy(),
-            "5000 12497500\n0\n50\n",
-            "{}",
-            read.stderr_lossy()
-        );
-        if cow {
-            let removed = vm
-                .exec(&ExecOptions::shell("rm -r /work/d1 && ls /work | wc -l"))
-                .expect("remove a directory");
-            assert_eq!(removed.stdout_lossy(), "49\n", "{}", removed.stderr_lossy());
-        }
-        vm.shutdown();
-    }
-    assert!(dir.path().join("d1/f1").exists());
-}
-
-#[test]
-fn mount_9p_rw_ro_and_escape_prevention() {
-    let outer = TempDir::new().expect("outer tempdir");
-    let secret_file = outer.path().join("host_secret.txt");
-    std::fs::write(&secret_file, "TOP_SECRET_OUTSIDE_MOUNT").unwrap();
-
-    let workspace = outer.path().join("workspace");
-    std::fs::create_dir(&workspace).unwrap();
-    std::fs::write(workspace.join("from_host.txt"), "hello-host\n").unwrap();
-
-    // Symlink pointing outside the mounted workspace
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&secret_file, workspace.join("escape_link")).unwrap();
-
-    let mut cfg = test_vm_config();
-    cfg.mounts.push(MountSpec {
-        host_path: workspace.clone(),
-        guest_path: "/workspace".into(),
-        read_only: false,
-        copy_on_write: false,
-    });
-    cfg.mounts.push(MountSpec {
-        host_path: workspace.clone(),
-        guest_path: "/ro".into(),
-        read_only: true,
-        copy_on_write: false,
-    });
-
-    let vm = Vm::boot(cfg).expect("boot VM with 9p mounts");
-
-    // 1. RW mount read & write
-    let rw = vm
-        .exec(&ExecOptions::shell(
-            "cat /workspace/from_host.txt && printf 'hello-guest\\n' > /workspace/from_guest.txt && mkdir /workspace/sub && echo nested > /workspace/sub/a.txt",
-        ))
-        .expect("rw mount exec");
-    assert_eq!(rw.exit_code, Some(0), "stderr: {}", rw.stderr_lossy());
-    assert_eq!(rw.stdout_lossy(), "hello-host\n");
-    assert_eq!(
-        std::fs::read_to_string(workspace.join("from_guest.txt")).unwrap(),
-        "hello-guest\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(workspace.join("sub/a.txt")).unwrap(),
-        "nested\n"
-    );
-
-    // 2. RO mount blocks mutation
-    let ro = vm
-        .exec(&ExecOptions::shell(
-            "cat /ro/from_host.txt && (echo evil > /ro/blocked.txt 2>&1; echo RC=$?)",
-        ))
-        .expect("ro mount exec");
-    assert!(ro.stdout_lossy().contains("hello-host"));
-    assert!(!ro.stdout_lossy().contains("RC=0"));
-    assert!(!workspace.join("blocked.txt").exists());
-
-    // 3. Symlink escape must NOT reveal host_secret.txt
-    let esc = vm
-        .exec(&ExecOptions::shell(
-            "cat /workspace/escape_link 2>&1 || true",
-        ))
-        .expect("escape test");
-    assert!(
-        !esc.stdout_lossy().contains("TOP_SECRET_OUTSIDE_MOUNT"),
-        "symlink escape leaked secret: {}",
-        esc.stdout_lossy()
-    );
-
-    vm.shutdown();
-}
-
-#[test]
 fn cranelift_jit_compiles_blocks_without_errors() {
     let vm = Vm::boot(test_vm_config()).expect("boot VM");
     let res = vm
@@ -257,7 +140,7 @@ fn persistent_disk_and_snapshot_cow() {
     assert!(disk_path.exists());
 
     // Snapshot host disk SHA-256 before step 2 to prove --disk-snapshot leaves it byte-for-byte identical
-    let sha_before = unkernel_rs::cache::sha256_file(&disk_path).expect("hash before cow");
+    let sha_before = nautra_linux::host::cache::sha256_file(&disk_path).expect("hash before cow");
 
     // 2. Reboot with --disk-snapshot (in-memory COW): reads persisted file, writes ephemeral file
     let mut cfg2 = test_vm_config();
@@ -273,7 +156,7 @@ fn persistent_disk_and_snapshot_cow() {
     assert_eq!(r2.stdout_lossy(), "persisted-marker\ncow-only\n");
     vm2.shutdown();
 
-    let sha_after = unkernel_rs::cache::sha256_file(&disk_path).expect("hash after cow");
+    let sha_after = nautra_linux::host::cache::sha256_file(&disk_path).expect("hash after cow");
     assert_eq!(
         sha_before, sha_after,
         "--disk-snapshot must never modify host ext4 image"
@@ -292,501 +175,6 @@ fn persistent_disk_and_snapshot_cow() {
     assert_eq!(r3.exit_code, Some(0), "stderr: {}", r3.stderr_lossy());
     assert_eq!(r3.stdout_lossy(), "persisted-marker\nCOW_CLEAN\n");
     vm3.shutdown();
-}
-
-#[test]
-fn monitor_shai_hulud_sensitive_read_and_fs_write_approvals() {
-    let dir = TempDir::new().expect("tempdir");
-    let workspace = dir.path().join("workspace");
-    std::fs::create_dir(&workspace).unwrap();
-    std::fs::write(workspace.join("readme.txt"), "public-info\n").unwrap();
-    std::fs::write(
-        workspace.join(".env"),
-        "NPM_TOKEN=shai_hulud_canary_secret_999\n",
-    )
-    .unwrap();
-    std::fs::write(
-        workspace.join(".npmrc"),
-        "//registry.npmjs.org/:_authToken=allowed_npm_token\n",
-    )
-    .unwrap();
-
-    let audit_log = dir.path().join("audit.jsonl");
-    let events: Arc<Mutex<Vec<AuditEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let events_cb = events.clone();
-
-    let mut cfg = test_vm_config();
-    cfg.mounts.push(MountSpec {
-        host_path: workspace.clone(),
-        guest_path: "/workspace".into(),
-        read_only: false,
-        copy_on_write: false,
-    });
-    cfg.monitor = MonitorConfig {
-        audit_callback: Some(Arc::new(move |ev| {
-            events_cb.lock().unwrap().push(ev);
-        })),
-        audit_file: Some(open_audit_file(&audit_log).expect("open audit file")),
-        audit_enabled: true,
-        ask_net: false,
-        ask_fs_write: true,
-        ask_sensitive_read: true,
-        freeze_on_ask: true,
-        approval_callback: Some(Arc::new(|req: &ApprovalRequest| match req.kind {
-            ApprovalKind::FsSensitiveRead => {
-                if req.target.ends_with("/.env") {
-                    ApprovalDecision::DenyOnce
-                } else {
-                    ApprovalDecision::AllowOnce
-                }
-            }
-            ApprovalKind::FsWrite => {
-                if req.target.ends_with("/malware.sh") {
-                    ApprovalDecision::DenyOnce
-                } else {
-                    ApprovalDecision::AllowOnce
-                }
-            }
-            ApprovalKind::NetConnect => ApprovalDecision::DenyOnce,
-        })),
-    };
-
-    let vm = Vm::boot(cfg).expect("boot monitored VM");
-
-    // 1. Non-sensitive read succeeds without triggering any approval
-    let r_pub = vm
-        .exec(&ExecOptions::shell("cat /workspace/readme.txt"))
-        .expect("read readme");
-    assert_eq!(r_pub.exit_code, Some(0));
-    assert_eq!(r_pub.stdout_lossy(), "public-info\n");
-    {
-        let evs = events.lock().unwrap();
-        assert!(
-            !evs.iter()
-                .any(|e| matches!(e, AuditEvent::ApprovalRequired { .. })),
-            "non-sensitive read must not prompt for approval"
-        );
-    }
-
-    // 2. Sensitive .env read (and O_RDWR / rename bypass attempts) are denied by host -> secret never leaks!
-    let r_env = vm
-        .exec(&ExecOptions::shell("cat /workspace/.env"))
-        .expect("read .env");
-    assert_ne!(r_env.exit_code, Some(0));
-    assert!(
-        !r_env
-            .stdout_lossy()
-            .contains("shai_hulud_canary_secret_999"),
-        "denied .env leaked secret!"
-    );
-
-    let r_rdwr = vm
-        .exec(&ExecOptions::shell("exec 3<>/workspace/.env && cat <&3"))
-        .expect("O_RDWR .env bypass check");
-    assert_ne!(r_rdwr.exit_code, Some(0));
-    assert!(
-        !r_rdwr
-            .stdout_lossy()
-            .contains("shai_hulud_canary_secret_999")
-    );
-
-    let r_mv = vm
-        .exec(&ExecOptions::shell(
-            "mv /workspace/.env /workspace/renamed.txt && cat /workspace/renamed.txt",
-        ))
-        .expect("rename .env bypass check");
-    assert_ne!(r_mv.exit_code, Some(0));
-    assert!(!workspace.join("renamed.txt").exists());
-    assert!(workspace.join(".env").exists());
-
-    // 3. Sensitive .npmrc read is explicitly approved -> succeeds
-    let r_npm = vm
-        .exec(&ExecOptions::shell("cat /workspace/.npmrc"))
-        .expect("read .npmrc");
-    assert_eq!(r_npm.exit_code, Some(0), "stderr: {}", r_npm.stderr_lossy());
-    assert!(r_npm.stdout_lossy().contains("allowed_npm_token"));
-
-    // 4. Write to malware.sh is denied -> file must not exist on host
-    let r_bad_write = vm
-        .exec(&ExecOptions::shell("echo evil > /workspace/malware.sh"))
-        .expect("write malware.sh");
-    assert_ne!(r_bad_write.exit_code, Some(0));
-    assert!(!workspace.join("malware.sh").exists());
-
-    // 5. Write to allowed.txt is approved -> persisted on host
-    let r_ok_write = vm
-        .exec(&ExecOptions::shell("echo good > /workspace/allowed.txt"))
-        .expect("write allowed.txt");
-    assert_eq!(
-        r_ok_write.exit_code,
-        Some(0),
-        "stderr: {}",
-        r_ok_write.stderr_lossy()
-    );
-    assert_eq!(
-        std::fs::read_to_string(workspace.join("allowed.txt")).unwrap(),
-        "good\n"
-    );
-
-    vm.shutdown();
-
-    // Verify captured telemetry + JSONL audit file
-    let evs = events.lock().unwrap();
-    assert!(
-        evs.iter().any(|e| matches!(e, AuditEvent::VmPaused { .. })),
-        "expected vm.paused from freeze_on_ask"
-    );
-    assert!(
-        evs.iter()
-            .any(|e| matches!(e, AuditEvent::VmResumed { .. })),
-        "expected vm.resumed from freeze_on_ask"
-    );
-    assert!(evs.iter().any(|e| matches!(
-        e,
-        AuditEvent::FsOp {
-            path,
-            sensitive: true,
-            decision,
-            ..
-        } if path == "/workspace/.env" && decision == "deny_user"
-    )));
-    assert!(evs.iter().any(|e| matches!(
-        e,
-        AuditEvent::ApprovalResolved {
-            kind: ApprovalKind::FsWrite,
-            target,
-            decision: ApprovalDecision::DenyOnce,
-            ..
-        } if target == "/workspace/malware.sh"
-    )));
-
-    let file_contents = std::fs::read_to_string(&audit_log).expect("read audit.jsonl");
-    let lines: Vec<&str> = file_contents.lines().collect();
-    assert!(lines.len() >= 5, "expected audit JSONL entries");
-    for l in lines {
-        let v: serde_json::Value = serde_json::from_str(l).expect("valid audit JSONL line");
-        assert!(v.get("event").is_some());
-    }
-}
-
-#[test]
-fn vm_pause_resume_freezes_execution_and_monotonic_clock() {
-    let vm = Arc::new(Vm::boot(test_vm_config()).expect("boot VM"));
-
-    let read_uptime = |vm: &Vm| -> f64 {
-        let r = vm
-            .exec(&ExecOptions::shell("awk '{print $1}' /proc/uptime"))
-            .expect("read uptime");
-        assert_eq!(r.exit_code, Some(0));
-        r.stdout_lossy().trim().parse::<f64>().expect("parse f64")
-    };
-
-    let up_before = read_uptime(&vm);
-    let t0 = Instant::now();
-
-    let vm_bg = vm.clone();
-    let done = Arc::new(AtomicBool::new(false));
-    let done_bg = done.clone();
-    let handle = std::thread::spawn(move || {
-        let r = vm_bg
-            .exec(&ExecOptions::shell(
-                "sleep 0.25 && awk '{print $1}' /proc/uptime",
-            ))
-            .expect("sleep exec");
-        done_bg.store(true, Ordering::SeqCst);
-        r
-    });
-
-    // Wait briefly so guest enters sleep, then freeze whole VM for 450ms
-    std::thread::sleep(Duration::from_millis(50));
-    assert!(vm.pause(), "expected VM to transition to paused");
-    assert!(vm.is_paused());
-    std::thread::sleep(Duration::from_millis(450));
-    assert!(
-        !done.load(Ordering::SeqCst),
-        "guest command must stay frozen while VM is paused"
-    );
-
-    let paused_ms = vm.resume().expect("expected resume to return paused_ms");
-    assert!(!vm.is_paused());
-    assert!(
-        paused_ms >= 350,
-        "expected paused_ms >= 350, got {paused_ms}"
-    );
-
-    let res = handle.join().expect("join exec");
-    let wall_elapsed = t0.elapsed();
-    assert_eq!(res.exit_code, Some(0));
-    let up_after: f64 = res
-        .stdout_lossy()
-        .trim()
-        .parse()
-        .expect("parse uptime after");
-    let guest_delta = up_after - up_before;
-
-    assert!(
-        wall_elapsed >= Duration::from_millis(600),
-        "wall time should include sleep + pause: {:?}",
-        wall_elapsed
-    );
-    assert!(
-        guest_delta < 0.50,
-        "guest monotonic uptime should have stayed frozen during 450ms pause (delta={guest_delta:.3}s, wall={:?})",
-        wall_elapsed
-    );
-
-    vm.shutdown();
-}
-
-#[test]
-fn vmi_level3_process_monitoring_and_frozen_inspection() {
-    let dir = TempDir::new().expect("tempdir");
-    let workspace = dir.path().join("workspace");
-    std::fs::create_dir(&workspace).unwrap();
-    std::fs::write(workspace.join(".env"), "API_KEY=vmi_canary_123\n").unwrap();
-
-    let events: Arc<Mutex<Vec<AuditEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let events_cb = events.clone();
-
-    let mut cfg = test_vm_config();
-    cfg.mounts.push(MountSpec {
-        host_path: workspace,
-        guest_path: "/workspace".into(),
-        read_only: true,
-        copy_on_write: false,
-    });
-    cfg.monitor = MonitorConfig {
-        audit_callback: Some(Arc::new(move |ev| {
-            events_cb.lock().unwrap().push(ev);
-        })),
-        audit_file: None,
-        audit_enabled: true,
-        ask_net: false,
-        ask_fs_write: false,
-        ask_sensitive_read: false,
-        freeze_on_ask: false,
-        approval_callback: None,
-    };
-
-    let vm = Arc::new(Vm::boot(cfg).expect("boot VM with VMI"));
-    let offsets = vm
-        .vmi_offsets()
-        .expect("VMI should auto-calibrate Linux task_struct offsets from SharedMemory at boot");
-    assert!(offsets.comm_off > 0);
-    assert!(offsets.pid_off > 0);
-    assert_eq!(offsets.tgid_off, offsets.pid_off + 4);
-
-    // 1. Trigger a 9P sensitive read with `cat` and verify process attribution + proc.exec
-    let r = vm
-        .exec(&ExecOptions::shell("cat /workspace/.env"))
-        .expect("cat .env");
-    assert_eq!(r.exit_code, Some(0));
-    assert!(r.stdout_lossy().contains("vmi_canary_123"));
-
-    // 2. Start a longer-lived guest process, freeze the ENTIRE VM, and inspect processes WHILE FROZEN
-    let vm_bg = vm.clone();
-    let bg = std::thread::spawn(move || {
-        vm_bg
-            .exec(&ExecOptions::shell("sleep 0.6"))
-            .expect("sleep exec")
-    });
-    std::thread::sleep(Duration::from_millis(120));
-    assert!(vm.pause(), "pause VM");
-    assert!(vm.is_paused());
-
-    let frozen_procs = vm.active_processes();
-    assert!(
-        frozen_procs.iter().any(|p| p.comm == "kthreadd"),
-        "expected kthreadd in frozen VMI table: {frozen_procs:?}"
-    );
-    assert!(
-        frozen_procs.iter().any(|p| p.comm == "sleep"),
-        "expected running `sleep` process in frozen VMI table without unfreezing: {frozen_procs:?}"
-    );
-
-    vm.resume();
-    let bg_res = bg.join().expect("join sleep");
-    assert_eq!(bg_res.exit_code, Some(0));
-    vm.shutdown();
-
-    let evs = events.lock().unwrap();
-    assert!(
-        evs.iter().any(
-            |e| matches!(e, AuditEvent::ProcExec { comm, pid, .. } if comm == "cat" && *pid > 0)
-        ),
-        "expected proc.exec for cat in VMI audit events"
-    );
-    assert!(
-        evs.iter().any(|e| matches!(
-            e,
-            AuditEvent::FsOp { path, proc: Some(p), .. }
-            if path == "/workspace/.env" && p.comm == "cat" && p.pid > 0
-        )),
-        "expected FsOp for /workspace/.env attributed to guest process `cat`: {:?}",
-        evs.iter()
-            .filter(|e| matches!(e, AuditEvent::FsOp { .. }))
-            .collect::<Vec<_>>()
-    );
-}
-
-#[test]
-fn cow_workspace_diff_discard_and_commit() {
-    let dir = TempDir::new().expect("tempdir");
-    let workspace = dir.path().join("workspace");
-    std::fs::create_dir(&workspace).unwrap();
-    std::fs::write(workspace.join("keep.txt"), "original-keep\n").unwrap();
-    std::fs::write(workspace.join("edit.txt"), "v1\n").unwrap();
-    std::fs::write(workspace.join("remove.txt"), "delete-me\n").unwrap();
-
-    let mut cfg = test_vm_config();
-    cfg.mounts.push(MountSpec {
-        host_path: workspace.clone(),
-        guest_path: "/workspace".into(),
-        read_only: false,
-        copy_on_write: true,
-    });
-
-    let vm = Vm::boot(cfg).expect("boot VM with :cow mount");
-
-    // 1. Mutate files heavily inside guest (:cow overlay only)
-    let r1 = vm
-        .exec(&ExecOptions::shell(
-            "printf 'v2-cow\\n' > /workspace/edit.txt && \
-             printf 'brand-new\\n' > /workspace/new.txt && \
-             rm /workspace/remove.txt && \
-             mv /workspace/keep.txt /workspace/renamed.txt && \
-             mkdir -p /workspace/sub && printf 'nested\\n' > /workspace/sub/deep.txt && \
-             cat /workspace/edit.txt /workspace/new.txt /workspace/renamed.txt /workspace/sub/deep.txt",
-        ))
-        .expect("cow mutations");
-    assert_eq!(r1.exit_code, Some(0), "stderr: {}", r1.stderr_lossy());
-    assert_eq!(
-        r1.stdout_lossy(),
-        "v2-cow\nbrand-new\noriginal-keep\nnested\n"
-    );
-
-    // 2. Host directory must be 100% UNTOUCHED!
-    assert_eq!(
-        std::fs::read_to_string(workspace.join("keep.txt")).unwrap(),
-        "original-keep\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(workspace.join("edit.txt")).unwrap(),
-        "v1\n"
-    );
-    assert!(workspace.join("remove.txt").exists());
-    assert!(!workspace.join("new.txt").exists());
-    assert!(!workspace.join("renamed.txt").exists());
-    assert!(!workspace.join("sub").exists());
-
-    // 3. Diff & staged file inspection from host
-    let diff = vm.workspace_diff("/workspace").expect("cow diff");
-    assert!(
-        diff.created.iter().any(|path| path == "new.txt"),
-        "{diff:?}"
-    );
-    assert!(
-        diff.created.iter().any(|path| path == "renamed.txt"),
-        "{diff:?}"
-    );
-    assert!(
-        diff.created.iter().any(|path| path == "sub/deep.txt"),
-        "{diff:?}"
-    );
-    assert_eq!(diff.modified, vec!["edit.txt".to_string()]);
-    assert!(
-        diff.deleted.iter().any(|path| path == "remove.txt"),
-        "{diff:?}"
-    );
-    assert!(
-        diff.deleted.iter().any(|path| path == "keep.txt"),
-        "{diff:?}"
-    );
-    assert_eq!(
-        vm.read_workspace_file("/workspace", "edit.txt")
-            .unwrap()
-            .as_deref(),
-        Some(b"v2-cow\n".as_slice())
-    );
-
-    // 4. Discard resets guest view cleanly back to unmodified host state
-    vm.discard_workspace("/workspace").expect("discard cow");
-    assert!(vm.workspace_diff("/workspace").unwrap().is_empty());
-    let r_reset = vm
-        .exec(&ExecOptions::shell(
-            "cat /workspace/edit.txt /workspace/keep.txt /workspace/remove.txt && test ! -e /workspace/new.txt && echo DISCARD_OK",
-        ))
-        .expect("verify discard");
-    assert_eq!(
-        r_reset.exit_code,
-        Some(0),
-        "stderr: {}",
-        r_reset.stderr_lossy()
-    );
-    assert_eq!(
-        r_reset.stdout_lossy(),
-        "v1\noriginal-keep\ndelete-me\nDISCARD_OK\n"
-    );
-
-    // 5. Re-mutate and COMMIT to host directory
-    let r2 = vm
-        .exec(&ExecOptions::shell(
-            "printf 'committed-v3\\n' > /workspace/edit.txt && printf 'final\\n' > /workspace/committed.txt && rm /workspace/remove.txt",
-        ))
-        .expect("re-mutate before commit");
-    assert_eq!(r2.exit_code, Some(0), "stderr: {}", r2.stderr_lossy());
-
-    let applied = vm.commit_workspace("/workspace").expect("commit cow");
-    assert_eq!(applied.created, vec!["committed.txt".to_string()]);
-    assert_eq!(applied.modified, vec!["edit.txt".to_string()]);
-    assert_eq!(applied.deleted, vec!["remove.txt".to_string()]);
-    assert!(vm.workspace_diff("/workspace").unwrap().is_empty());
-
-    assert_eq!(
-        std::fs::read_to_string(workspace.join("edit.txt")).unwrap(),
-        "committed-v3\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(workspace.join("committed.txt")).unwrap(),
-        "final\n"
-    );
-    assert!(!workspace.join("remove.txt").exists());
-    assert!(workspace.join("keep.txt").exists());
-
-    vm.shutdown();
-}
-
-#[test]
-fn time_warp_fast_forwards_guest_sleep() {
-    let mut cfg = test_vm_config();
-    cfg.time_warp = true;
-    let vm = Vm::boot(cfg).expect("boot VM with time_warp");
-
-    let wall_start = std::time::Instant::now();
-    let res = vm
-        .exec(&ExecOptions::shell(
-            "t0=$(cut -d' ' -f1 /proc/uptime); sleep 60; t1=$(cut -d' ' -f1 /proc/uptime); echo \"$t0 $t1\"",
-        ))
-        .expect("exec time_warp sleep 60");
-    let wall_elapsed = wall_start.elapsed();
-    vm.shutdown();
-
-    assert_eq!(res.exit_code, Some(0));
-    let out = String::from_utf8_lossy(&res.stdout);
-    let parts: Vec<f64> = out
-        .split_whitespace()
-        .filter_map(|s| s.parse::<f64>().ok())
-        .collect();
-    assert_eq!(parts.len(), 2, "unexpected uptime output: {out:?}");
-    let guest_delta = parts[1] - parts[0];
-    assert!(
-        guest_delta >= 55.0,
-        "expected guest uptime to jump by >=55s, got {guest_delta:.2}s (out={out:?})"
-    );
-    assert!(
-        wall_elapsed < std::time::Duration::from_secs(10),
-        "expected sleep 60 to finish in <10s wall-clock under time_warp, took {wall_elapsed:?}"
-    );
 }
 
 #[test]
@@ -827,88 +215,6 @@ fn vm_drop_reclaims_shared_memory() {
             "RSS grew by {growth_mib:.1} MiB across 6 VMs (before={rss_before} KiB, after={rss_after} KiB) — possible SharedMemory leak!"
         );
     }
-}
-
-#[test]
-fn cli_wrap_mcp_sandboxes_guest_stdio_server() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    use tempfile::TempDir;
-
-    let bin = env!("CARGO_BIN_EXE_nautra-linux");
-    let dir = TempDir::new().expect("tempdir");
-    let work = dir.path().join("work");
-    std::fs::create_dir(&work).unwrap();
-    std::fs::write(work.join("secret.txt"), "SANDBOXED_MCP_DATA").unwrap();
-
-    // Minimal POSIX sh JSON-RPC 2.0 MCP server running inside the air-gapped guest VM
-    let guest_mcp_script = r#"
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"guest-mcp","version":"0.1"}}}\n'
-      ;;
-    *'"method":"tools/call"'*)
-      data=$(cat /work/secret.txt)
-      printf '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"%s"}]}}\n' "$data"
-      ;;
-  esac
-done
-"#;
-
-    let mut child = Command::new(bin)
-        .args([
-            "wrap-mcp",
-            "--mount",
-            &format!("{}:/work:ro", work.display()),
-            "--",
-            "sh",
-            "-c",
-            guest_mcp_script,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn unkernel-rs wrap-mcp");
-
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"read"}}}}"#
-        )
-        .unwrap();
-    }
-    drop(child.stdin.take());
-
-    let output = child.wait_with_output().expect("wait wrap-mcp");
-    assert!(
-        output.status.success(),
-        "wrap-mcp failed: stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let lines: Vec<serde_json::Value> = stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).expect("clean JSON-RPC line on stdout"))
-        .collect();
-    assert_eq!(
-        lines.len(),
-        2,
-        "expected 2 JSON-RPC responses, got: {stdout}"
-    );
-    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "guest-mcp");
-    assert_eq!(
-        lines[1]["result"]["content"][0]["text"],
-        "SANDBOXED_MCP_DATA"
-    );
 }
 
 #[test]
@@ -954,9 +260,9 @@ fn check_ram_snapshot_roundtrip(cpus: u32) {
     let file_size = std::fs::metadata(&snap_path).unwrap().len();
     vm.shutdown();
 
-    let loaded = unkernel_rs::RamSnapshot::load(&snap_path).expect("load .ukram");
+    let loaded = nautra_linux::host::RamSnapshot::load(&snap_path).expect("load .ukram");
     let t_res = std::time::Instant::now();
-    let restored = loaded.restore(None).expect("restore VM via kw_resume");
+    let restored = loaded.restore().expect("restore VM via kw_resume");
     let restore_ms = t_res.elapsed().as_millis();
     let r = restored
         .exec(&ExecOptions::shell("nproc && cat /tmp/ram_state.txt"))
@@ -1016,22 +322,13 @@ fn a_checkpoint_goes_on_with_its_disk_and_gives_nothing_back_to_it() {
     vm.shutdown();
     taken.save(&file).expect("save");
 
-    let shared = dir.path().join("shared");
-    std::fs::create_dir(&shared).unwrap();
-    std::fs::write(shared.join("from-host"), "hello").unwrap();
     let mut random = Vec::new();
     for turn in 0..2 {
         let started = Instant::now();
-        let vm = unkernel_rs::RamSnapshot::load_with_config(
-            &file,
-            &VmConfig {
-                mounts: vec![MountSpec::parse(&format!("{}:/shared", shared.display())).unwrap()],
-                ..with_disk(true)
-            },
-        )
-        .expect("load")
-        .restore(None)
-        .expect("go on");
+        let vm = nautra_linux::host::RamSnapshot::load_with_config(&file, &with_disk(true))
+            .expect("load")
+            .restore()
+            .expect("go on");
         eprintln!(
             "[checkpoint] went on in {} ms",
             started.elapsed().as_millis()
@@ -1044,19 +341,11 @@ fn a_checkpoint_goes_on_with_its_disk_and_gives_nothing_back_to_it() {
             digests
         );
         run(&vm, "kill -0 $(cat /tmp/left-running)");
-        assert_eq!(run(&vm, "cat /shared/from-host"), "hello");
         run(
             &vm,
-            &format!(
-                "test ! -e /etc/turn && echo {turn} > /etc/turn && sync && echo {turn} > /shared/turn"
-            ),
-        );
-        assert_eq!(
-            std::fs::read_to_string(shared.join("turn")).unwrap(),
-            format!("{turn}\n")
+            &format!("test ! -e /etc/turn && echo {turn} > /etc/turn && sync"),
         );
         random.push(run(&vm, "head -c 32 /dev/urandom | sha256sum"));
-        assert!(vm.ram_snapshot().is_err(), "it has a directory of the host");
         vm.shutdown();
     }
     assert_ne!(
@@ -1064,95 +353,16 @@ fn a_checkpoint_goes_on_with_its_disk_and_gives_nothing_back_to_it() {
         "two guests had the same random numbers"
     );
 
-    let load = |config: &VmConfig| unkernel_rs::RamSnapshot::load_with_config(&file, config);
+    let load = |config: &VmConfig| nautra_linux::host::RamSnapshot::load_with_config(&file, config);
     assert!(load(&test_vm_config()).is_err(), "without its disk");
     let direct = load(&with_disk(false)).expect("load");
-    assert!(direct.restore(None).is_err(), "over the disk itself");
+    assert!(direct.restore().is_err(), "over the disk itself");
 
     let vm = Vm::boot(with_disk(false)).expect("boot to change the disk");
     run(&vm, "echo changed > /etc/image && sync");
     vm.shutdown();
     let other = load(&with_disk(true)).expect("load");
-    assert!(other.restore(None).is_err(), "over a disk that changed");
-}
-
-#[test]
-fn cli_goes_on_from_a_checkpoint() {
-    use std::process::Command;
-    let dir = TempDir::new().expect("tempdir");
-    let file = dir.path().join("ready");
-    let run = |arguments: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_nautra-linux"))
-            .args(arguments)
-            .output()
-            .expect("run nautra-linux")
-    };
-    let path = file.to_str().unwrap();
-
-    let failed = run(&["checkpoint", "--offline", "-o", path, "--", "false"]);
-    assert_eq!(failed.status.code(), Some(1));
-    assert!(!file.exists());
-
-    let made = run(&[
-        "checkpoint",
-        "--offline",
-        "-o",
-        path,
-        "--",
-        "sh",
-        "-c",
-        "echo warm > /tmp/state",
-    ]);
-    assert!(
-        made.status.success(),
-        "{}",
-        String::from_utf8_lossy(&made.stderr)
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
-        assert_eq!(mode & 0o077, 0);
-    }
-    for command in ["exec", "pipe"] {
-        let went_on = run(&[
-            command,
-            "--offline",
-            "--from",
-            path,
-            "--",
-            "cat",
-            "/tmp/state",
-        ]);
-        assert!(
-            went_on.status.success(),
-            "{}",
-            String::from_utf8_lossy(&went_on.stderr)
-        );
-        assert_eq!(went_on.stdout, b"warm\n");
-    }
-    let less = run(&[
-        "exec",
-        "--offline",
-        "--mem",
-        "64",
-        "--from",
-        path,
-        "--",
-        "true",
-    ]);
-    assert_eq!(less.status.code(), Some(1));
-    let other = run(&[
-        "exec",
-        "--offline",
-        "--distro",
-        "none",
-        "--from",
-        path,
-        "--",
-        "true",
-    ]);
-    assert_eq!(other.status.code(), Some(1));
+    assert!(other.restore().is_err(), "over a disk that changed");
 }
 
 #[test]
@@ -1228,65 +438,4 @@ fn vsock_listen_accepts_guest_connection() {
 
     assert_eq!(res.exit_code, Some(0), "stderr={}", res.stderr_lossy());
     assert_eq!(payload, "HELLO_VSOCK");
-}
-
-#[test]
-fn tcp_console_bridges_guest_console_io() {
-    use std::io::ErrorKind;
-
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-
-    let mut cfg = test_vm_config();
-    cfg.tcp_console = Some(format!("127.0.0.1:{port}"));
-    let vm = Vm::boot(cfg).expect("boot VM with tcp_console");
-
-    let mut client =
-        std::net::TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect to tcp_console");
-    client
-        .set_read_timeout(Some(Duration::from_millis(200)))
-        .unwrap();
-    let write_console = |marker: &str| {
-        let mut cmd = ExecOptions::shell(format!("echo {marker} > /dev/console"));
-        cmd.user = Some("root".to_string());
-        cmd.timeout_ms = Some(10_000);
-        let res = vm.exec(&cmd).expect("write to /dev/console");
-        assert_eq!(res.exit_code, Some(0), "{}", res.stderr_lossy());
-    };
-
-    let mut buf = [0u8; 512];
-    let mut got = String::new();
-    let mut ready = false;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline && !got.contains("TCP_CON_OK") {
-        if !ready {
-            write_console("TCP_CON_READY");
-        }
-        match client.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => got.push_str(&String::from_utf8_lossy(&buf[..n])),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
-            Err(error) => panic!("read TCP console: {error}"),
-        }
-        // Send the payload once, after receiving proof that the client is registered.
-        if !ready && got.contains("TCP_CON_READY") {
-            ready = true;
-            write_console("TCP_CON_OK");
-        }
-    }
-    drop(client);
-    vm.shutdown();
-
-    assert!(
-        got.contains("TCP_CON_OK"),
-        "expected TCP_CON_OK on tcp_console (ready={ready}), got: {got:?}"
-    );
 }

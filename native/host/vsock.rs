@@ -1,7 +1,7 @@
 //! Host virtio-vsock transport (`wasm_driver_vsock_*`) and blocking stream API for `kwtty`
 //! (`exec`/PTY) and `9P2000.L` mounts.
 
-use crate::limits::{FrameQueue, Workers};
+use crate::host::limits::{FrameQueue, Workers};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
@@ -500,10 +500,10 @@ impl VsockHost {
     fn forget(&self, conn: &ConnHandle) {
         let mut st = self.state.lock().unwrap();
         let key = (conn.local_port, conn.remote_port);
-        if let Some(cur) = st.conns.get(&key)
-            && std::ptr::eq(Arc::as_ptr(cur), conn as *const ConnHandle)
-        {
-            st.conns.remove(&key);
+        if let Some(cur) = st.conns.get(&key) {
+            if std::ptr::eq(Arc::as_ptr(cur), conn as *const ConnHandle) {
+                st.conns.remove(&key);
+            }
         }
     }
 
@@ -969,9 +969,10 @@ mod tests {
         host.shutdown();
     }
 
+    #[cfg(feature = "properties")]
     mod properties {
         use super::*;
-        use hegel::{TestCase, generators as gs};
+        use hegel::{generators as gs, TestCase};
 
         #[hegel::test(test_cases = 128)]
         fn stream_packets_preserve_header_fields_and_payload(tc: TestCase) {

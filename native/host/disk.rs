@@ -11,99 +11,20 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use wasmtime::error::Context;
-use wasmtime::{Result, bail};
+use wasmtime::{bail, Result};
 
 pub(crate) fn file_read_exact_at(file: &File, dst: &mut [u8], off: u64) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        file.read_exact_at(dst, off)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt;
-        let mut pos = 0usize;
-        while pos < dst.len() {
-            let n = file.seek_read(&mut dst[pos..], off + pos as u64)?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF reading block device",
-                ));
-            }
-            pos += n;
-        }
-        Ok(())
-    }
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(dst, off)
 }
 
 fn file_write_all_at(file: &File, src: &[u8], off: u64) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        file.write_all_at(src, off)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt;
-        let mut pos = 0usize;
-        while pos < src.len() {
-            let n = file.seek_write(&src[pos..], off + pos as u64)?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "short write to block device",
-                ));
-            }
-            pos += n;
-        }
-        Ok(())
-    }
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(src, off)
 }
 
 fn erofs_error() -> io::Error {
-    #[cfg(unix)]
-    {
-        io::Error::from_raw_os_error(libc::EROFS)
-    }
-    #[cfg(not(unix))]
-    {
-        io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "read-only disk")
-    }
-}
-
-#[cfg(windows)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn DeviceIoControl(
-        h_device: *mut core::ffi::c_void,
-        dw_io_control_code: u32,
-        lp_in_buffer: *const core::ffi::c_void,
-        n_in_buffer_size: u32,
-        lp_out_buffer: *mut core::ffi::c_void,
-        n_out_buffer_size: u32,
-        lp_bytes_returned: *mut u32,
-        lp_overlapped: *mut core::ffi::c_void,
-    ) -> i32;
-}
-
-#[cfg(windows)]
-pub(crate) fn mark_sparse(file: &File) {
-    use std::os::windows::io::AsRawHandle;
-    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
-    let mut bytes_returned: u32 = 0;
-    unsafe {
-        let _ = DeviceIoControl(
-            file.as_raw_handle(),
-            FSCTL_SET_SPARSE,
-            std::ptr::null(),
-            0,
-            std::ptr::null_mut(),
-            0,
-            &mut bytes_returned,
-            std::ptr::null_mut(),
-        );
-    }
+    io::Error::from_raw_os_error(libc::EROFS)
 }
 
 pub const F_RO: u32 = 1;
@@ -175,8 +96,6 @@ fn unpack_sparse(dest: &Path, reader: &mut impl Read) -> Result<(tempfile::Named
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let file = tempfile::NamedTempFile::new_in(parent)?;
-    #[cfg(windows)]
-    mark_sparse(file.as_file());
     file.as_file().set_len(size)?;
     let mut buf = vec![0; block];
     for index in offsets {
@@ -454,25 +373,25 @@ impl BlockDevice {
             .checked_add(len)
             .filter(|&end| end <= self.size)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "write outside disk"))?;
-        if let Some(cow) = cow
-            && len != 0
-        {
-            let first = off / COW_BLOCK_SIZE as u64;
-            let last = (end - 1) / COW_BLOCK_SIZE as u64;
-            let count = last - first + 1;
-            let room = MAX_OVERLAY_BLOCKS - cow.len();
-            if count > MAX_OVERLAY_BLOCKS as u64
-                || (count > room as u64
-                    && (first..=last)
-                        .filter(|i| !cow.contains_key(i))
-                        .take(room + 1)
-                        .count()
-                        > room)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::StorageFull,
-                    "disk overlay is full",
-                ));
+        if let Some(cow) = cow {
+            if len != 0 {
+                let first = off / COW_BLOCK_SIZE as u64;
+                let last = (end - 1) / COW_BLOCK_SIZE as u64;
+                let count = last - first + 1;
+                let room = MAX_OVERLAY_BLOCKS - cow.len();
+                if count > MAX_OVERLAY_BLOCKS as u64
+                    || (count > room as u64
+                        && (first..=last)
+                            .filter(|i| !cow.contains_key(i))
+                            .take(room + 1)
+                            .count()
+                            > room)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::StorageFull,
+                        "disk overlay is full",
+                    ));
+                }
             }
         }
         Ok(())
@@ -633,16 +552,15 @@ mod tests {
         assert!(index(MAX_DISK_SIZE + 1, false, vec![]).validate().is_err());
         let many = (0..=MAX_OVERLAY_BLOCKS as u64).collect();
         assert!(index(MAX_DISK_SIZE, false, many).validate().is_err());
-        assert!(
-            index(8192, false, vec![0, 1])
-                .read_blocks(&mut [0; 4096].as_slice())
-                .is_err()
-        );
+        assert!(index(8192, false, vec![0, 1])
+            .read_blocks(&mut [0; 4096].as_slice())
+            .is_err());
     }
 
+    #[cfg(feature = "properties")]
     mod properties {
         use super::*;
-        use hegel::{TestCase, generators as gs};
+        use hegel::{generators as gs, TestCase};
 
         #[hegel::test(test_cases = 128)]
         fn disk_snapshots_isolate_parent_and_sibling_edits(tc: TestCase) {

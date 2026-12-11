@@ -1,5 +1,8 @@
 // Answers a Linux guest that has directories of the host: 9P2000.L, the
-// protocol Linux mounts them with. One frame in, one frame out.
+// protocol Linux mounts them with. One frame in, one answer out.
+//
+// What is in a file does not pass through here: the answer to a read or a
+// write says which file and where, and native/host/shares.rs carries it out.
 //
 // What a guest sends is whatever it likes, so every number is read only where
 // the frame has it, a name is one name and never a way up, and a share that is
@@ -18,6 +21,11 @@ type Session = { size: Int, share: Share?, listing: Listing? }
 type Server = { sessions: Map[Int, Session], names: names.Names }
 
 type Listing = { number: Int, data: Bytes, starts: List[Int] }
+
+type Answer =
+  | Say(Bytes)
+  | Read { file: Int, offset: Int, count: Int }
+  | Write { file: Int, offset: Int }
 
 type Field = { text: String, after: Int }
 
@@ -64,6 +72,9 @@ local fn session(server: Server, who: Int) -> Session = map.get(server.sessions,
   share: none,
   listing: none,
 }
+
+// The directory a connection has.
+fn given(server: Server, who: Int) -> Share? = session(server, who).share
 
 // Closes what a connection had open.
 fn end(mut server: Server, who: Int) -> Unit = {
@@ -562,28 +573,23 @@ local fn read_directory(mut server: Server, who: Int, share: Share, frame: Bytes
   ok(answer + entries)
 }
 
-local fn read(server: Server, who: Int, frame: Bytes) -> Result[Bytes, Int] = {
+local fn read(server: Server, who: Int, frame: Bytes) -> Result[Answer, Int] = {
   let name = held(server, who, u32(frame, 7)!)!
   let most = int.min(u32(frame, 19)!, session(server, who).size - 11)
   guard not name.is_directory else err(errno.IS_DIRECTORY)
   guard name.can_read else err(errno.BAD_FILE)
   let file = option.to_result(name.file, errno.BAD_FILE)!
-  let data = files.read(file, place(frame, 11)!, most)!
-  var answer = bytes.new()
-  bytes.append_u32_le(answer, bytes.len(data))
-  ok(answer + data)
+  ok(Read { file: file, offset: place(frame, 11)!, count: most })
 }
 
-local fn write(server: Server, who: Int, frame: Bytes) -> Result[Bytes, Int] = {
+// What is to be written stays with the host: `frame` may end before it.
+local fn write(server: Server, who: Int, frame: Bytes) -> Result[Answer, Int] = {
   let name = held(server, who, u32(frame, 7)!)!
-  guard u32(frame, 19)! == bytes.len(frame) - 23 else err(errno.PROTOCOL)
+  guard u32(frame, 19)! == u32(frame, 0)! - 23 else err(errno.PROTOCOL)
   guard not name.is_directory else err(errno.IS_DIRECTORY)
   guard name.can_write else err(errno.BAD_FILE)
   let file = option.to_result(name.file, errno.BAD_FILE)!
-  let count = files.write(file, place(frame, 11)!, frame, 23)!
-  var answer = bytes.new()
-  bytes.append_u32_le(answer, count)
-  ok(answer)
+  ok(Write { file: file, offset: place(frame, 11)! })
 }
 
 local fn sync(server: Server, who: Int, frame: Bytes) -> Result[Bytes, Int] = {
@@ -669,8 +675,6 @@ local fn ask(mut server: Server, who: Int, share: Share, asked: Int, frame: Byte
     74 => rename_at(server, who, share, frame),
     76 => unlink_at(server, who, share, frame),
     110 => walk(server, who, share, frame),
-    116 => read(server, who, frame),
-    118 => write(server, who, frame),
     120 => let_go(server, who, frame),
     122 => remove(server, who, share, frame),
     _ => err(errno.NOT_SUPPORTED),
@@ -682,10 +686,19 @@ local fn answer_to(mut server: Server, who: Int, shares: List[Share], asked: Int
   102 => err(errno.NOT_SUPPORTED),
   104 => attach(server, who, shares, frame),
   108 => ok(bytes.new()),
-  _ => match session(server, who).share {
-    some(share) => ask(server, who, share, asked, frame),
-    none => err(errno.BAD_FILE),
-  },
+  _ => ask(server, who, joined(server, who)!, asked, frame),
+}
+
+local fn joined(server: Server, who: Int) -> Result[Share, Int] = option.to_result(
+  session(server, who).share,
+  errno.BAD_FILE,
+)
+
+local fn move_data(server: Server, who: Int, asked: Int, frame: Bytes) -> Result[Answer, Int] = {
+  let share = joined(server, who)!
+  guard asked == 116 or not share.read_only else err(errno.READ_ONLY)
+  if asked == 116 then read(server, who, frame)
+  else write(server, who, frame)
 }
 
 local fn framed(asked: Int, tag: Int, said: Bytes) -> Bytes = {
@@ -696,16 +709,21 @@ local fn framed(asked: Int, tag: Int, said: Bytes) -> Bytes = {
   answer + said
 }
 
-// Answers one whole frame. `shares` are the ones no connection has yet.
-fn answer(mut server: Server, shares: List[Share], who: Int, frame: Bytes) -> Bytes = {
+local fn refused(tag: Int, failed: Int) -> Answer = {
+  var said = bytes.new()
+  bytes.append_u32_le(said, failed)
+  Say(framed(7, tag, said))
+}
+
+// Answers one frame. `shares` are the ones no connection has yet.
+fn answer(mut server: Server, shares: List[Share], who: Int, frame: Bytes) -> Answer = {
   let asked = bytes.get(frame, 4) ?? 0
   let tag = bytes.get_u16_le(frame, 5) ?? 0
-  match answer_to(server, who, shares, asked, frame) {
-    ok(said) => framed(asked + 1, tag, said),
-    err(failed) => {
-      var said = bytes.new()
-      bytes.append_u32_le(said, failed)
-      framed(7, tag, said)
-    },
+  if asked == 116 or asked == 118 then match move_data(server, who, asked, frame) {
+    ok(moves) => moves,
+    err(failed) => refused(tag, failed),
+  } else match answer_to(server, who, shares, asked, frame) {
+    ok(said) => Say(framed(asked + 1, tag, said)),
+    err(failed) => refused(tag, failed),
   }
 }

@@ -3,7 +3,7 @@
 
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use wasmtime::{Result, bail, format_err};
+use wasmtime::{bail, format_err, Result};
 
 const MAX_MODULE_BYTES: usize = 128 << 20;
 const MAX_RECORDS: usize = 1 << 20;
@@ -159,10 +159,10 @@ fn parse_custom_name(wasm: &[u8], payload: usize, end: usize) -> Result<(&str, u
 pub fn parse_custom_sections(wasm: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
     let mut out = HashMap::new();
     for s in parse_sections(wasm)? {
-        if s.id == 0
-            && let Ok((name, data)) = parse_custom_name(wasm, s.payload, s.end)
-        {
-            out.insert(name.to_string(), wasm[data..s.end].to_vec());
+        if s.id == 0 {
+            if let Ok((name, data)) = parse_custom_name(wasm, s.payload, s.end) {
+                out.insert(name.to_string(), wasm[data..s.end].to_vec());
+            }
         }
     }
     Ok(out)
@@ -883,7 +883,7 @@ mod tests {
         assert!(end_at(usize::MAX, 1, 16).is_err());
     }
 
-    use crate::cache::{DEFAULT_SMP_SHA256, DEFAULT_UNKERNEL_VERSION, default_cache_dir};
+    use crate::host::cache::{default_cache_dir, DEFAULT_SMP_SHA256, DEFAULT_UNKERNEL_VERSION};
 
     #[test]
     fn rejects_invalid_wasm_header() {

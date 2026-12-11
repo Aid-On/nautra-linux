@@ -2,35 +2,33 @@
 //! WASI, block disk, atomic IRQ delivery, `vsock`, `kwtty`, `9p2000.L`, Cranelift guest JIT,
 //! `StoreLimits`, `epoch_interruption`, and optional Landlock self-sandboxing.
 
-use crate::cache::{
-    DEFAULT_UNKERNEL_VERSION, KernelCacheMode, default_cache_dir, prepare_artifacts_for_cpus,
+use crate::host::cache::{
+    default_cache_dir, prepare_artifacts_for_cpus, KernelCacheMode, DEFAULT_UNKERNEL_VERSION,
 };
-use crate::disk::{BlockDevice, DiskOverlay, DiskOverlayIndex, create_disk_from_kwsparse};
-use crate::fs9p::{P9_VSOCK_PORT, P9Server, WorkspaceDiff, WorkspaceSnapshot};
-use crate::jit::{JitStats, SharedJitState, TaskJitState};
-use crate::kwtty::{
-    ExecOptions, ExecResult, exec_subprocess, run_interactive_pty, run_stdio_pipes,
+use crate::host::disk::{create_disk_from_kwsparse, BlockDevice, DiskOverlay, DiskOverlayIndex};
+use crate::host::jit::{JitStats, SharedJitState, TaskJitState};
+use crate::host::kwtty::{
+    exec_subprocess, run_interactive_pty, run_stdio_pipes, ExecOptions, ExecResult,
 };
-use crate::monitor::{ApprovalDecision, ApprovalRequest, Monitor, MonitorConfig, PauseController};
-use crate::sandbox::{
-    SandboxPathGrant, SandboxStatus, apply_landlock, fill_random, init_rss_handle, peak_rss_mib,
+use crate::host::sandbox::{
+    apply_landlock, fill_random, init_rss_handle, peak_rss_mib, SandboxPathGrant, SandboxStatus,
 };
-use crate::vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
-use crate::vsock::VsockHost;
+use crate::host::shares;
+use crate::host::vsock::VsockHost;
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::Write;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+    AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wasmtime::error::Context;
 use wasmtime::{
-    Caller, Config, Engine, Global, Instance, InstancePre, Linker, MemoryType, Module, Result,
-    SharedMemory, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline, Val, bail, format_err,
+    bail, format_err, Caller, Config, Engine, Global, Instance, InstancePre, Linker, MemoryType,
+    Module, Result, SharedMemory, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline, Val,
 };
 
 // WASI constants
@@ -80,10 +78,6 @@ const MAX_IOVECS: usize = 1024;
 const MAX_PACKET_BYTES: usize = 65536;
 // Includes parked Linux tasks, secondary vCPUs and the boot and timer threads.
 const MAX_HOST_WORKERS: usize = 256;
-const MAX_TCP_CONSOLE_CLIENTS: usize = 4;
-const MAX_CONSOLE_STDIN_BYTES: usize = 64 * 1024;
-const TCP_CONSOLE_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
-const TCP_CONSOLE_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const DEFAULT_RAM_LOAD_MAX_CPUS: u32 = 4;
 const DEFAULT_RAM_LOAD_MAX_MEMORY_MIB: u32 = 256;
 
@@ -95,7 +89,6 @@ fn guest_range(memory: usize, addr: u64, len: u64, limit: usize) -> Option<Range
 }
 
 // Host IRQ bits (matching unkernel core.mjs)
-const IRQ_CONSOLE_BIT: u32 = 1 << 1;
 const IRQ_VSOCK_BIT: u32 = 1 << 6;
 const IRQ_SNAPSHOT_BIT: u32 = 1 << 8;
 const IRQ_DROP_CACHES_BIT: u32 = 1 << 11;
@@ -106,49 +99,21 @@ pub struct MountSpec {
     pub host_path: PathBuf,
     pub guest_path: String,
     pub read_only: bool,
-    /// Stage all guest writes/deletes/renames in a pure-Rust in-memory Copy-on-Write overlay
-    /// without mutating `host_path` (supports `diff`, `snapshot`, `commit`, and `discard`).
-    pub copy_on_write: bool,
 }
 
 impl MountSpec {
-    /// Parse `HOST_DIR:GUEST_PATH[:ro|rw|cow]` (supports Windows drive letters like `C:\work:/workspace:cow`).
+    /// Parse `HOST_DIR:GUEST_PATH[:ro|rw]`.
     pub fn parse(spec: &str) -> Result<Self> {
-        let bytes = spec.as_bytes();
-        let prefix_len = if bytes.len() >= 6
-            && &bytes[..4] == b"\\\\?\\"
-            && bytes[4].is_ascii_alphabetic()
-            && bytes[5] == b':'
-        {
-            6
-        } else if bytes.len() >= 2
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
-        {
-            2
-        } else {
-            0
+        let parts: Vec<&str> = spec.split(':').collect();
+        let (host_path, guest_path, read_only) = match parts[..] {
+            [host, guest] | [host, guest, "rw"] => (host, guest, false),
+            [host, guest, "ro"] => (host, guest, true),
+            _ => bail!("{spec:?} is not HOST_DIR:GUEST_PATH, with :ro or :rw after it or not"),
         };
-
-        let parts: Vec<&str> = spec[prefix_len..].split(':').collect();
-        if parts.len() < 2 || parts.len() > 3 {
-            bail!("invalid mount spec {spec:?} (expected HOST_DIR:GUEST_PATH[:ro|rw|cow])");
-        }
-        let (read_only, copy_on_write) = match parts.get(2).copied() {
-            None | Some("rw") => (false, false),
-            Some("ro") => (true, false),
-            Some("cow") => (false, true),
-            Some(other) => {
-                bail!("invalid mount mode {other:?} (expected 'ro', 'rw', or 'cow')")
-            }
-        };
-        let host_path = format!("{}{}", &spec[..prefix_len], parts[0]);
         Ok(Self {
             host_path: PathBuf::from(host_path),
-            guest_path: parts[1].to_string(),
+            guest_path: guest_path.to_string(),
             read_only,
-            copy_on_write,
         })
     }
 }
@@ -177,20 +142,10 @@ pub struct VmConfig {
     pub data_disk_ro: bool,
     /// Keep writes to `data_disk` in an in-memory 4 KiB COW overlay (never mutates host file).
     pub data_disk_snapshot: bool,
-    /// Optional pre-populated [`WorkspaceSnapshot`] overlays seeded onto matching `:cow` mounts.
-    pub workspace_snapshots: Vec<WorkspaceSnapshot>,
-    /// Host-side audit telemetry, interactive approval gates, and freeze-on-ask policy.
-    pub monitor: MonitorConfig,
     pub vm_timeout: Option<Duration>,
-    /// Fast-forward idle guest clock waits (`sleep()`, `nanosleep()`, `setTimeout()`) by advancing
-    /// a virtual clock offset in `clock_time_get` / `poll_oneoff` (defeats malware time-bombs).
-    pub time_warp: bool,
     pub sandbox: bool,
     pub require_sandbox: bool,
     pub forward_console: bool,
-    /// Optional TCP bind address (e.g. `"127.0.0.1:2323"`) bridging raw guest console stdin/stdout
-    /// so external terminals can attach via `socat -,raw,echo=0 TCP:127.0.0.1:2323`.
-    pub tcp_console: Option<String>,
 }
 
 impl Default for VmConfig {
@@ -211,14 +166,10 @@ impl Default for VmConfig {
             data_disk: None,
             data_disk_ro: false,
             data_disk_snapshot: false,
-            workspace_snapshots: Vec::new(),
-            monitor: MonitorConfig::default(),
             vm_timeout: None,
-            time_warp: false,
             sandbox: false,
             require_sandbox: false,
             forward_console: false,
-            tcp_console: None,
         }
     }
 }
@@ -250,8 +201,6 @@ struct PortableRamHeader {
     distro: Option<String>,
     #[serde(default)]
     disk: Option<DiskOverlayIndex>,
-    #[serde(default)]
-    vmi_offsets: Option<TaskStructOffsets>,
     run_meta: Vec<(u64, usize)>,
 }
 
@@ -289,7 +238,6 @@ impl PortableRamHeader {
 #[derive(Clone)]
 pub struct RamSnapshot {
     base_config: VmConfig,
-    vmi_offsets: Option<TaskStructOffsets>,
     pub memory_bytes: usize,
     pub monotonic_ns: u64,
     pub vsock_init: Option<(u32, u32)>,
@@ -316,14 +264,14 @@ impl RamSnapshot {
     }
 
     /// Restore a live Linux VM from this RAM checkpoint via `kw_resume` (skips kernel boot).
-    pub fn restore(&self, monitor: Option<MonitorConfig>) -> Result<Vm> {
-        Vm::restore_ram_snapshot(self, monitor)
+    pub fn restore(&self) -> Result<Vm> {
+        Vm::restore_ram_snapshot(self)
     }
 
     /// Save this live-RAM checkpoint to a gzip-compressed `.ukram` file on disk.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
-        use flate2::Compression;
         use flate2::write::GzEncoder;
+        use flate2::Compression;
 
         let path = path.as_ref();
         let parent = path
@@ -340,7 +288,6 @@ impl RamSnapshot {
             vsock_init: self.vsock_init,
             distro: self.base_config.distro.clone(),
             disk: self.disk.as_ref().map(DiskOverlay::index),
-            vmi_offsets: self.vmi_offsets,
             run_meta: self.pages.iter().map(|(off, b)| (*off, b.len())).collect(),
         };
         header.validate_pages()?;
@@ -465,7 +412,6 @@ impl RamSnapshot {
         };
         Ok(Self {
             base_config,
-            vmi_offsets: header.vmi_offsets,
             memory_bytes: header.memory_bytes,
             monotonic_ns: header.monotonic_ns,
             vsock_init: header.vsock_init,
@@ -612,9 +558,6 @@ struct VmState {
     initrd: Arc<Vec<u8>>,
     disks: Vec<BlockDevice>,
     forward_console: bool,
-    console_clients: Mutex<Vec<(u64, std::net::TcpStream)>>,
-    time_warp: bool,
-    virtual_offset_ns: AtomicU64,
     vm_deadline: Option<Instant>,
     ram_restore: bool,
     pending_snapshot: Mutex<Option<mpsc::SyncSender<Result<CapturedRam>>>>,
@@ -627,16 +570,12 @@ struct VmState {
     switches: AtomicI32,
 
     // Console stdin. CPU 0 waits on the kernel's shared interrupt word.
-    wake_mu: Mutex<VecDeque<u8>>,
 
     // Open virtual initrd files (fd >= 4)
     open_files: Mutex<HashMap<u32, OpenFile>>,
 
     // Subsystems
     vsock: Mutex<Option<Arc<VsockHost>>>,
-    pause: Arc<PauseController>,
-    monitor: Arc<Monitor>,
-    vmi: Arc<VmiTracker>,
     last_monotonic_ns: AtomicU64,
 
     // Shutdown coordination
@@ -822,24 +761,18 @@ impl VmState {
     }
 
     fn monotonic_ns(&self) -> u64 {
-        let paused = self.pause.paused_ns();
-        let warp = self.virtual_offset_ns.load(Ordering::Relaxed);
         let raw = self
             .monotonic_base_ns
-            .saturating_add(self.boot_instant.elapsed().as_nanos() as u64)
-            .saturating_sub(paused)
-            .saturating_add(warp);
+            .saturating_add(self.boot_instant.elapsed().as_nanos() as u64);
         let prev = self.last_monotonic_ns.fetch_max(raw, Ordering::Relaxed);
         prev.max(raw)
     }
 
     fn realtime_ns(&self) -> u64 {
-        let warp = self.virtual_offset_ns.load(Ordering::Relaxed);
-        (SystemTime::now()
+        SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_nanos() as u64)
-            .saturating_add(warp)
+            .as_nanos() as u64
     }
 
     fn atomic_word(&self, addr: usize) -> Option<&AtomicU32> {
@@ -874,23 +807,11 @@ impl VmState {
         })
     }
 
-    fn push_console_input(&self, bytes: &[u8]) {
-        {
-            let mut q = self.wake_mu.lock().unwrap();
-            let avail = MAX_CONSOLE_STDIN_BYTES.saturating_sub(q.len());
-            if avail > 0 {
-                q.extend(&bytes[..bytes.len().min(avail)]);
-            }
-        }
-        self.set_irq_bits(IRQ_CONSOLE_BIT);
-    }
-
     fn trigger_exit(&self, code: i32) {
         if !self.exited.swap(true, Ordering::SeqCst) {
             self.workers.lock().unwrap().take();
             self.spawner.lock().unwrap().take();
             self.exit_code.store(code, Ordering::SeqCst);
-            self.monitor.shutdown();
             if let Some(vsock) = self.vsock.lock().unwrap().as_ref() {
                 vsock.shutdown();
             }
@@ -986,14 +907,12 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
          prev_dead: i32|
          -> Result<i64> {
             let vm = caller.data().vm.clone();
-            if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
+            if vm.exited.load(Ordering::SeqCst) {
                 return Err(format_err!("vm_exited"));
             }
             vm.switches.fetch_add(1, Ordering::Relaxed);
             let cpu_id = caller.data().cpu_id;
             let cpu = &vm.cpus[cpu_id];
-            vm.vmi
-                .on_cpu_switch(cpu_id, prev, next, prev_dead, &vm.monitor);
 
             let handles = caller
                 .data()
@@ -1047,7 +966,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let rx = my_rx.unwrap();
             match rx.recv() {
                 Ok(msg) => {
-                    if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
+                    if vm.exited.load(Ordering::SeqCst) {
                         return Err(format_err!("vm_exited"));
                     }
                     handles.restore_caller(&mut caller, msg.globals);
@@ -1400,7 +1319,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let Some(vsock) = vsock else {
                 return -ENODEV;
             };
-            let h = crate::vsock::VSOCK_HEADER_SIZE;
+            let h = crate::host::vsock::VSOCK_HEADER_SIZE;
             let Some(header) = vm.buffer(hdr_ptr as u64, h as u64, h) else {
                 return -EIO;
             };
@@ -1411,11 +1330,6 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             vm.mem_read(header.start, &mut pkt[..h]);
             if !data.is_empty() {
                 vm.mem_read(data.start, &mut pkt[h..]);
-            }
-            let dst_port = u32::from_le_bytes(pkt[20..24].try_into().unwrap());
-            if dst_port == P9_VSOCK_PORT {
-                vm.vmi
-                    .record_p9_tx_on_cpu(caller.data().cpu_id, &vm.monitor);
             }
             vsock.driver_send(&pkt)
         },
@@ -1433,7 +1347,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "wasm_driver_vsock_recv",
         |caller: Caller<'_, TaskStore>, buf_ptr: i64, max: i32| -> i32 {
             let vm = &caller.data().vm;
-            let limit = MAX_PACKET_BYTES + crate::vsock::VSOCK_HEADER_SIZE;
+            let limit = MAX_PACKET_BYTES + crate::host::vsock::VSOCK_HEADER_SIZE;
             if max < 0
                 || (buf_ptr != 0
                     && vm
@@ -1477,8 +1391,11 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "kw_host_jit_compile",
         |mut caller: Caller<'_, TaskStore>, ptr: i64, len: i64, slot: i32, flags: i32| -> i32 {
             let vm = caller.data().vm.clone();
-            let Some(range) = vm.buffer(ptr as u64, len as u64, crate::jit::MAX_JIT_MODULE_BYTES)
-            else {
+            let Some(range) = vm.buffer(
+                ptr as u64,
+                len as u64,
+                crate::host::jit::MAX_JIT_MODULE_BYTES,
+            ) else {
                 return -1;
             };
             if !vm.cpus[caller.data().cpu_id].jit.accepts(range.len()) {
@@ -1798,26 +1715,12 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 if len == 0 {
                     continue;
                 }
-                let has_tcp_console = !vm.console_clients.lock().unwrap().is_empty();
-                if vm.forward_console || has_tcp_console {
+                if vm.forward_console {
                     chunk.resize(len, 0);
                     vm.mem_read(range.start, &mut chunk);
-                    if vm.forward_console {
-                        let mut err = std::io::stderr().lock();
-                        let _ = err.write_all(&chunk);
-                        let _ = err.flush();
-                    }
-                    if has_tcp_console {
-                        let mut clients = vm.console_clients.lock().unwrap();
-                        clients.retain_mut(|(_, stream)| {
-                            if stream.write_all(&chunk).is_ok() {
-                                true
-                            } else {
-                                let _ = stream.shutdown(std::net::Shutdown::Both);
-                                false
-                            }
-                        });
-                    }
+                    let mut err = std::io::stderr().lock();
+                    let _ = err.write_all(&chunk);
+                    let _ = err.flush();
                 }
             }
             vm.mem_write_u32(nwritten as usize, total as u32);
@@ -1837,21 +1740,8 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             };
             let mut total = 0u32;
             if fd == 0 {
-                let mut q = vm.wake_mu.lock().unwrap();
-                for range in vectors {
-                    let len = range.len();
-                    let take = len.min(q.len());
-                    if take == 0 {
-                        break;
-                    }
-                    let bytes: Vec<u8> = q.drain(..take).collect();
-                    vm.mem_write(range.start, &bytes);
-                    total += take as u32;
-                    if take < len {
-                        break;
-                    }
-                }
-                if total == 0 && n > 0 {
+                // The guest's console is not typed into.
+                if n > 0 {
                     return EAGAIN;
                 }
             } else {
@@ -2005,7 +1895,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
          nevents: u32|
          -> Result<i32> {
             let vm = &caller.data().vm;
-            if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
+            if vm.exited.load(Ordering::SeqCst) {
                 return Err(format_err!("vm_exited"));
             }
             if !(1..=1024).contains(&nsubs) {
@@ -2059,7 +1949,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 });
             }
 
-            let collect_ready = |stdin_len: usize| -> Vec<(u64, u16, u8, u64)> {
+            let collect_ready = || -> Vec<(u64, u16, u8, u64)> {
                 let mut evs = Vec::new();
                 for s in &subs {
                     if s.tag == EVENTTYPE_CLOCK {
@@ -2072,9 +1962,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                             evs.push((s.userdata, 0, s.tag, 0));
                         }
                     } else if s.tag == EVENTTYPE_FD_READ && s.clock_or_fd == 0 {
-                        if stdin_len > 0 {
-                            evs.push((s.userdata, 0, s.tag, stdin_len as u64));
-                        }
+                        continue;
                     } else if s.tag == EVENTTYPE_FD_WRITE
                         && (s.clock_or_fd == 1 || s.clock_or_fd == 2)
                     {
@@ -2086,7 +1974,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 evs
             };
 
-            let mut events = collect_ready(vm.wake_mu.lock().unwrap().len());
+            let mut events = collect_ready();
             if events.is_empty() && !vm.exited.load(Ordering::SeqCst) {
                 let mut min_wait_ns = u64::MAX;
                 for s in &subs {
@@ -2099,49 +1987,18 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                         min_wait_ns = min_wait_ns.min(s.deadline.saturating_sub(now));
                     }
                 }
-                let warp_start = (vm.time_warp && min_wait_ns != u64::MAX).then(Instant::now);
-                let wait = if warp_start.is_some() {
-                    // Linux can divide a long sleep into thousands of short timers.
-                    // Check IRQs on every poll, but yield to host I/O once per
-                    // 100 ms of skipped guest time instead of sleeping on every tick.
-                    const IO_INTERVAL_NS: u64 = 100_000_000;
-                    let offset = vm.virtual_offset_ns.load(Ordering::Relaxed);
-                    if min_wait_ns >= IO_INTERVAL_NS - offset % IO_INTERVAL_NS {
-                        Duration::from_nanos(min_wait_ns.min(1_000_000))
-                    } else {
-                        Duration::ZERO
-                    }
-                } else {
-                    Duration::from_nanos(min_wait_ns.min(50_000_000))
-                };
+                let wait = Duration::from_nanos(min_wait_ns.min(50_000_000));
                 let addr = vm.irq_addr.load(Ordering::Acquire);
-                let timed_out = if wait.is_zero() {
-                    true
-                } else if addr != 0 {
+                if addr != 0 {
                     // Devices and other CPUs wake CPU 0 on the same IRQ word.
-                    vm.wait32(caller.data().cpu_id, addr as u64, 0, Some(wait))?
-                        == wasmtime::WaitResult::TimedOut as i32
+                    vm.wait32(caller.data().cpu_id, addr as u64, 0, Some(wait))?;
                 } else {
                     std::thread::sleep(wait);
-                    true
-                };
-                let stdin_len = vm.wake_mu.lock().unwrap().len();
-                if let Some(start) = warp_start
-                    && timed_out
-                    && stdin_len == 0
-                    && vm
-                        .atomic_word(addr)
-                        .is_some_and(|word| word.load(Ordering::SeqCst) == 0)
-                    && !vm.exited.load(Ordering::SeqCst)
-                {
-                    let remaining = min_wait_ns.saturating_sub(start.elapsed().as_nanos() as u64);
-                    vm.virtual_offset_ns
-                        .fetch_add(remaining.min(10_000_000_000), Ordering::Relaxed);
                 }
-                events = collect_ready(stdin_len);
+                events = collect_ready();
             }
 
-            if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
+            if vm.exited.load(Ordering::SeqCst) {
                 return Err(format_err!("vm_exited"));
             }
 
@@ -2163,7 +2020,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "sched_yield",
         |caller: Caller<'_, TaskStore>| -> Result<i32> {
             let vm = &caller.data().vm;
-            if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
+            if vm.exited.load(Ordering::SeqCst) {
                 return Err(format_err!("vm_exited"));
             }
             Ok(ESUCCESS)
@@ -2211,15 +2068,12 @@ fn instantiate_for_task(
         if vm.exited.load(Ordering::SeqCst) {
             return Err(format_err!("vm_exited"));
         }
-        if !vm.pause.wait_if_paused() {
-            return Err(format_err!("vm_exited"));
-        }
-        if let Some(dl) = vm.vm_deadline
-            && Instant::now() >= dl
-        {
-            vm.timed_out.store(true, Ordering::SeqCst);
-            vm.trigger_exit(124);
-            return Err(format_err!("vm_timeout"));
+        if let Some(dl) = vm.vm_deadline {
+            if Instant::now() >= dl {
+                vm.timed_out.store(true, Ordering::SeqCst);
+                vm.trigger_exit(124);
+                return Err(format_err!("vm_timeout"));
+            }
         }
         Ok(UpdateDeadline::Continue(1))
     });
@@ -2246,16 +2100,16 @@ fn instantiate_for_task(
             _ => 0,
         })
         .unwrap_or(0);
-    if vm.irq_addr.load(Ordering::Acquire) == 0
-        && let Some(g) = instance.get_global(&mut store, "wasm_host_irqs")
-    {
-        let addr = match g.get(&mut store) {
-            Val::I32(v) => v as u32 as usize,
-            Val::I64(v) => v as usize,
-            _ => 0,
-        };
-        if addr != 0 {
-            vm.irq_addr.store(addr, Ordering::Release);
+    if vm.irq_addr.load(Ordering::Acquire) == 0 {
+        if let Some(g) = instance.get_global(&mut store, "wasm_host_irqs") {
+            let addr = match g.get(&mut store) {
+                Val::I32(v) => v as u32 as usize,
+                Val::I64(v) => v as usize,
+                _ => 0,
+            };
+            if addr != 0 {
+                vm.irq_addr.store(addr, Ordering::Release);
+            }
         }
     }
 
@@ -2350,10 +2204,10 @@ fn load_cached_artifacts(
         bundle_pin: std::env::var("UNKERNEL_RS_BUNDLE_SHA256").ok(),
     };
 
-    if !cfg.rebuild_cache
-        && let Some(hit) = cache.lock().unwrap().get(&key).cloned()
-    {
-        return Ok((hit, 0));
+    if !cfg.rebuild_cache {
+        if let Some(hit) = cache.lock().unwrap().get(&key).cloned() {
+            return Ok((hit, 0));
+        }
     }
 
     let resolved = prepare_artifacts_for_cpus(
@@ -2385,9 +2239,6 @@ fn load_cached_artifacts(
 pub struct Vm {
     state: Arc<VmState>,
     vsock: Arc<VsockHost>,
-    p9: Arc<P9Server>,
-    monitor: Arc<Monitor>,
-    vmi: Arc<VmiTracker>,
     boot_config: VmConfig,
     sandbox_status: SandboxStatus,
     timings: BootTimings,
@@ -2409,15 +2260,8 @@ impl Vm {
 
     /// Restore a live Linux VM from a [`RamSnapshot`] via `kw_resume`, skipping Linux kernel boot
     /// and `/init` while preserving `tmpfs`, `/tmp/*`, installed packages in RAM, and running tasks.
-    pub fn restore_ram_snapshot(
-        snap: &RamSnapshot,
-        monitor: Option<MonitorConfig>,
-    ) -> Result<Self> {
-        let mut cfg = snap.base_config.clone();
-        if let Some(m) = monitor {
-            cfg.monitor = m;
-        }
-        Self::boot_internal(cfg, Some(snap))
+    pub fn restore_ram_snapshot(snap: &RamSnapshot) -> Result<Self> {
+        Self::boot_internal(snap.base_config.clone(), Some(snap))
     }
 
     fn boot_internal(cfg: VmConfig, ram_restore: Option<&RamSnapshot>) -> Result<Self> {
@@ -2432,9 +2276,7 @@ impl Vm {
             );
         }
 
-        // Keep the effective runtime policy and clear transient snapshot payloads.
-        let mut boot_config = cfg.clone();
-        boot_config.workspace_snapshots.clear();
+        let boot_config = cfg.clone();
 
         let engine = shared_engine()?;
 
@@ -2473,7 +2315,7 @@ impl Vm {
         let mut grants = Vec::with_capacity(cfg.mounts.len());
         for m in &cfg.mounts {
             if !m.host_path.exists() {
-                if !m.read_only && !m.copy_on_write {
+                if !m.read_only {
                     std::fs::create_dir_all(&m.host_path).with_context(|| {
                         format!("create mount directory {}", m.host_path.display())
                     })?;
@@ -2483,7 +2325,7 @@ impl Vm {
             }
             grants.push(SandboxPathGrant {
                 path: m.host_path.clone(),
-                read_only: m.read_only || m.copy_on_write,
+                read_only: m.read_only,
             });
         }
 
@@ -2492,25 +2334,15 @@ impl Vm {
 
         let pages = cfg.memory_mib * 16; // 64 KiB Wasm pages
         let memory_bytes = (pages as usize) * 65536;
-        if let Some(snap) = ram_restore
-            && snap.memory_bytes != memory_bytes
-        {
-            bail!(
+        if let Some(snap) = ram_restore {
+            if snap.memory_bytes != memory_bytes {
+                bail!(
                 "RAM snapshot memory size ({} bytes) does not match VM config ({memory_bytes} bytes)",
                 snap.memory_bytes
             );
+            }
         }
         let memory = SharedMemory::new(&engine, MemoryType::shared(pages, pages))?;
-
-        let pause = PauseController::new(engine.clone());
-        let monitor = Monitor::new(cfg.monitor, pause.clone());
-        let vmi = VmiTracker::new(memory.clone(), memory_bytes);
-        if let Some(snap) = ram_restore
-            && let Some(off) = snap.vmi_offsets
-        {
-            vmi.seed_offsets(off);
-        }
-        monitor.attach_vmi(vmi.clone());
 
         let vm_deadline = cfg
             .vm_timeout
@@ -2537,9 +2369,6 @@ impl Vm {
             initrd: artifacts.initrd,
             disks,
             forward_console: cfg.forward_console,
-            console_clients: Mutex::new(Vec::new()),
-            time_warp: cfg.time_warp,
-            virtual_offset_ns: AtomicU64::new(0),
             vm_deadline,
             ram_restore: ram_restore.is_some(),
             pending_snapshot: Mutex::new(None),
@@ -2553,12 +2382,8 @@ impl Vm {
                 })
                 .collect(),
             switches: AtomicI32::new(0),
-            wake_mu: Mutex::new(VecDeque::new()),
             open_files: Mutex::new(HashMap::new()),
             vsock: Mutex::new(None),
-            pause,
-            monitor: monitor.clone(),
-            vmi: vmi.clone(),
             last_monotonic_ns: AtomicU64::new(ram_restore.map(|s| s.monotonic_ns).unwrap_or(0)),
             workers: Mutex::new(Some(Arc::new(workers))),
             workers_done: Mutex::new(workers_done),
@@ -2576,113 +2401,15 @@ impl Vm {
             }
         }
 
-        // Optional TCP console bridge (`--tcp-console 127.0.0.1:2323`), bound before Landlock
-        if let Some(bind_addr) = &cfg.tcp_console {
-            let listener = std::net::TcpListener::bind(bind_addr)
-                .with_context(|| format!("bind tcp_console on {bind_addr}"))?;
-            listener.set_nonblocking(true)?;
-            let st_con = Arc::downgrade(&state);
-            let active_clients = Arc::new(AtomicUsize::new(0));
-            let next_client_id = Arc::new(AtomicU64::new(1));
-            std::thread::Builder::new()
-                .name("unkernel-tcp-console".into())
-                .spawn(move || {
-                    use std::io::Read;
-                    struct ClientGuard {
-                        active: Arc<AtomicUsize>,
-                        state: std::sync::Weak<VmState>,
-                        id: u64,
-                    }
-                    impl Drop for ClientGuard {
-                        fn drop(&mut self) {
-                            self.active.fetch_sub(1, Ordering::AcqRel);
-                            if let Some(st) = self.state.upgrade() {
-                                st.console_clients
-                                    .lock()
-                                    .unwrap()
-                                    .retain(|(cid, _)| *cid != self.id);
-                            }
-                        }
-                    }
-
-                    while let Some(st) = st_con.upgrade() {
-                        if st.exited.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        match listener.accept() {
-                            Ok((mut stream, _)) => {
-                                // Enforce concurrent client cap.
-                                let prev = active_clients.fetch_add(1, Ordering::AcqRel);
-                                if prev >= MAX_TCP_CONSOLE_CLIENTS {
-                                    active_clients.fetch_sub(1, Ordering::AcqRel);
-                                    drop(stream);
-                                    continue;
-                                }
-                                let client_id = next_client_id.fetch_add(1, Ordering::Relaxed);
-                                let _ = stream.set_nonblocking(false);
-                                let _ = stream.set_read_timeout(Some(TCP_CONSOLE_READ_TIMEOUT));
-                                if let Ok(writer) = stream.try_clone() {
-                                    let _ =
-                                        writer.set_write_timeout(Some(TCP_CONSOLE_WRITE_TIMEOUT));
-                                    st.console_clients.lock().unwrap().push((client_id, writer));
-                                }
-                                let guard = ClientGuard {
-                                    active: Arc::clone(&active_clients),
-                                    state: Arc::downgrade(&st),
-                                    id: client_id,
-                                };
-                                let st_rx = Arc::downgrade(&st);
-                                if std::thread::Builder::new()
-                                    .name("unkernel-tcp-console-rx".into())
-                                    .spawn(move || {
-                                        let _guard = guard;
-                                        let mut buf = [0u8; 1024];
-                                        loop {
-                                            let Some(st_live) = st_rx.upgrade() else {
-                                                break;
-                                            };
-                                            if st_live.exited.load(Ordering::SeqCst) {
-                                                break;
-                                            }
-                                            match stream.read(&mut buf) {
-                                                Ok(0) => break,
-                                                Ok(n) => st_live.push_console_input(&buf[..n]),
-                                                Err(ref e)
-                                                    if e.kind()
-                                                        == std::io::ErrorKind::WouldBlock
-                                                        || e.kind()
-                                                            == std::io::ErrorKind::TimedOut =>
-                                                {
-                                                    continue;
-                                                }
-                                                Err(_) => break,
-                                            }
-                                        }
-                                    })
-                                    .is_err()
-                                {
-                                    // ClientGuard drops immediately if thread spawn fails.
-                                }
-                            }
-                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(Duration::from_millis(25));
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                })
-                .ok();
-        }
-
         let vsock = VsockHost::new(state.irq_callback(IRQ_VSOCK_BIT));
-        if let Some(snap) = ram_restore
-            && let Some((cid, rx_max)) = snap.vsock_init
-        {
-            vsock.driver_init(cid, rx_max);
+        if let Some(snap) = ram_restore {
+            if let Some((cid, rx_max)) = snap.vsock_init {
+                vsock.driver_init(cid, rx_max);
+            }
         }
         *state.vsock.lock().unwrap() = Some(vsock.clone());
 
-        let p9 = P9Server::attach(&vsock, Some(monitor.clone()));
+        shares::Guest::listen(&vsock);
 
         // Apply optional Linux Landlock self-sandboxing inside a dedicated per-VM worker-spawner
         // thread so all vCPU/boot/epoch workers inherit confinement while leaving the caller thread
@@ -2797,64 +2524,39 @@ impl Vm {
             .context("boot instance failed to initialize")
             .inspect_err(|_| state.stop_workers(1))?;
 
-        // Wait for guest kwtty readiness by running `true` (skip for non-Linux kernels like FreeBSD
-        // that boot directly to serial/TCP console without kwbox/kwtty).
-        let is_freebsd = cfg.distro.as_deref() == Some("freebsd");
-        if !is_freebsd {
-            // On SMP, Linux may continue booting after a CPU bring-up failure.
-            // Verify the actual online set in the same kwtty readiness round trip.
-            let mut ready_probe = if cfg.cpus > 1 {
-                ExecOptions::new("cat", ["/sys/devices/system/cpu/online"])
-            } else {
-                ExecOptions::new("true", Vec::<String>::new())
-            };
-            ready_probe.timeout_ms = Some(
-                cfg.vm_timeout
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(30_000),
-            );
-            let probe = exec_subprocess(&vsock, &ready_probe)
-                .context("guest failed to reach kwtty readiness")
-                .inspect_err(|_| state.stop_workers(1))?;
-            if cfg.cpus > 1 {
-                let online = probe.stdout_lossy();
-                if probe.exit_code != Some(0) || online.trim() != format!("0-{}", cfg.cpus - 1) {
-                    state.stop_workers(1);
-                    bail!(
-                        "requested {} vCPUs, Linux reports online CPUs {:?}. Check guest RAM and SMP kernel support",
-                        cfg.cpus,
-                        online.trim()
-                    );
-                }
+        // Wait for guest kwtty readiness by running `true`.
+        // On SMP, Linux may continue booting after a CPU bring-up failure.
+        // Verify the actual online set in the same kwtty readiness round trip.
+        let mut ready_probe = if cfg.cpus > 1 {
+            ExecOptions::new("cat", ["/sys/devices/system/cpu/online"])
+        } else {
+            ExecOptions::new("true", Vec::<String>::new())
+        };
+        ready_probe.timeout_ms = Some(
+            cfg.vm_timeout
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(30_000),
+        );
+        let probe = exec_subprocess(&vsock, &ready_probe)
+            .context("guest failed to reach kwtty readiness")
+            .inspect_err(|_| state.stop_workers(1))?;
+        if cfg.cpus > 1 {
+            let online = probe.stdout_lossy();
+            if probe.exit_code != Some(0) || online.trim() != format!("0-{}", cfg.cpus - 1) {
+                state.stop_workers(1);
+                bail!(
+                    "requested {} vCPUs, Linux reports online CPUs {:?}. Check guest RAM and SMP kernel support",
+                    cfg.cpus,
+                    online.trim()
+                );
             }
         }
         let ready_ms = t_boot.elapsed().as_millis() as u64;
 
-        // Mount configured host directories via 9P2000.L over vsock (including :cow overlays)
-        for m in &cfg.mounts {
-            let want = m.guest_path.trim_end_matches('/');
-            let snap = cfg
-                .workspace_snapshots
-                .iter()
-                .find(|s| s.guest_path.trim_end_matches('/') == want);
-            if let Err(e) = p9.mount_with_image_metadata(
-                &vsock,
-                &m.host_path,
-                &m.guest_path,
-                m.read_only,
-                m.copy_on_write || snap.is_some(),
-                snap,
-                None,
-                15_000,
-            ) {
-                state.stop_workers(1);
-                return Err(e);
-            }
+        for mount in &cfg.mounts {
+            shares::mount(&vsock, &mount.host_path, &mount.guest_path, mount.read_only)
+                .inspect_err(|_| state.stop_workers(1))?;
         }
-
-        // Auto-calibrate Level-3 VMI task_struct offsets directly from SharedMemory once boot +
-        // initial mounts have settled so boot-time helper processes don't spam proc.exec events.
-        let _ = vmi.calibrate();
 
         let timings = BootTimings {
             cpus: cfg.cpus,
@@ -2868,9 +2570,6 @@ impl Vm {
         Ok(Self {
             state,
             vsock,
-            p9,
-            monitor,
-            vmi,
             boot_config,
             sandbox_status,
             timings,
@@ -2890,30 +2589,6 @@ impl Vm {
             bail!("VM timed out (epoch interrupted)");
         }
         res
-    }
-
-    /// Dynamically mount an additional host directory at runtime via 9P2000.L.
-    pub fn mount(
-        &self,
-        host_path: &std::path::Path,
-        guest_path: &str,
-        read_only: bool,
-    ) -> Result<()> {
-        self.p9
-            .mount_in_guest(&self.vsock, host_path, guest_path, read_only, 15_000)
-    }
-
-    /// Dynamically mount an additional host directory in copy-on-write (`:cow`) staging mode.
-    pub fn mount_cow(&self, host_path: &std::path::Path, guest_path: &str) -> Result<()> {
-        self.p9.mount_in_guest_ext(
-            &self.vsock,
-            host_path,
-            guest_path,
-            false,
-            true,
-            None,
-            15_000,
-        )
     }
 
     /// Capture a full live-RAM kernel checkpoint via `unkernel`'s cooperative `wasm_snapshot_point`
@@ -2955,7 +2630,6 @@ impl Vm {
                 Ok(Ok(captured)) => {
                     return Ok(RamSnapshot {
                         base_config: self.boot_config.clone(),
-                        vmi_offsets: self.vmi.offsets(),
                         memory_bytes: captured.memory_bytes,
                         monotonic_ns: captured.monotonic_ns,
                         vsock_init: self.vsock.driver_params(),
@@ -2982,8 +2656,8 @@ impl Vm {
         &self,
         guest_port: u16,
         timeout: Duration,
-    ) -> Result<crate::vsock::VsockStream> {
-        crate::kwtty::connect_guest_tcp(&self.vsock, guest_port, timeout)
+    ) -> Result<crate::host::vsock::VsockStream> {
+        crate::host::kwtty::connect_guest_tcp(&self.vsock, guest_port, timeout)
     }
 
     /// Open a raw host→guest `vsock` stream to `guest_port` (CID 3).
@@ -2991,7 +2665,7 @@ impl Vm {
         &self,
         guest_port: u32,
         timeout: Duration,
-    ) -> Result<crate::vsock::VsockStream> {
+    ) -> Result<crate::host::vsock::VsockStream> {
         self.vsock
             .connect(guest_port, timeout)
             .map_err(|e| format_err!("vsock connect(port={guest_port}): {e}"))
@@ -2999,59 +2673,8 @@ impl Vm {
 
     /// Listen on host `vsock` `port` (CID 2) for incoming connections from guest programs
     /// (e.g. `kwbox vsock connect <port>`).
-    pub fn vsock_listen(&self, port: u32) -> crate::vsock::VsockListener {
-        crate::vsock::VsockListener::bind(&self.vsock, port)
-    }
-
-    /// Return the pending created/modified/deleted file diff for a `:cow` workspace mount.
-    pub fn workspace_diff(&self, guest_path: &str) -> Result<WorkspaceDiff> {
-        self.p9.diff_workspace(guest_path)
-    }
-
-    /// Return pending diffs for all `:cow` workspace mounts.
-    pub fn diff_all_workspaces(&self) -> Vec<WorkspaceDiff> {
-        self.p9.diff_all_cow_workspaces()
-    }
-
-    /// Read the staged (or underlying host) bytes of `rel_path` inside a `:cow` workspace mount.
-    pub fn read_workspace_file(&self, guest_path: &str, rel_path: &str) -> Result<Option<Vec<u8>>> {
-        self.p9.read_workspace_file(guest_path, rel_path)
-    }
-
-    /// Commit staged `:cow` changes for `guest_path` back to the real host directory and return
-    /// the diff that was applied.
-    pub fn commit_workspace(&self, guest_path: &str) -> Result<WorkspaceDiff> {
-        self.p9.commit_workspace(guest_path)
-    }
-
-    /// Discard all staged `:cow` mutations for `guest_path`, rolling the workspace back to the
-    /// unmodified host directory contents and invalidating guest VFS dentries/page caches.
-    pub fn discard_workspace(&self, guest_path: &str) -> Result<()> {
-        self.p9.discard_workspace(guest_path)?;
-        if !self.is_paused() && !self.state.exited.load(Ordering::SeqCst) {
-            let mut opts = ExecOptions::shell("echo 3 > /proc/sys/vm/drop_caches");
-            opts.user = Some("root".to_string());
-            opts.timeout_ms = Some(3_000);
-            let _ = exec_subprocess(&self.vsock, &opts);
-        }
-        Ok(())
-    }
-
-    /// List live guest Linux processes via untamperable host-side `SharedMemory` VMI.
-    ///
-    /// Works even while the VM is completely frozen via [`Vm::pause`].
-    pub fn active_processes(&self) -> Vec<ProcInfo> {
-        self.vmi.active_processes()
-    }
-
-    /// Return the guest Linux process scheduled on CPU 0 via host-side VMI (if calibrated).
-    pub fn current_process(&self) -> Option<ProcInfo> {
-        self.vmi.current_proc()
-    }
-
-    /// Return the dynamically auto-calibrated Linux `task_struct` offsets (if calibration succeeded).
-    pub fn vmi_offsets(&self) -> Option<TaskStructOffsets> {
-        self.vmi.offsets()
+    pub fn vsock_listen(&self, port: u32) -> crate::host::vsock::VsockListener {
+        crate::host::vsock::VsockListener::bind(&self.vsock, port)
     }
 
     /// Attach an interactive PTY shell to host stdin/stdout.
@@ -3095,43 +2718,8 @@ impl Vm {
         self.state.timed_out.load(Ordering::SeqCst)
     }
 
-    /// Freeze the entire guest Linux VM immediately via Wasmtime epoch interruption
-    /// (also pauses guest monotonic time). Returns `true` if transitioned running -> paused.
-    pub fn pause(&self) -> bool {
-        self.monitor.pause_vm("host_request")
-    }
-
-    /// Resume a previously paused guest Linux VM. Returns `Some(paused_ms)` if transitioned
-    /// paused -> running.
-    pub fn resume(&self) -> Option<u64> {
-        self.monitor.resume_vm()
-    }
-
-    /// Whether the guest Linux VM is currently frozen.
-    pub fn is_paused(&self) -> bool {
-        self.monitor.pause_controller().is_paused()
-    }
-
-    /// Snapshot pending interactive approval requests currently waiting on host judgment.
-    pub fn pending_approvals(&self) -> Vec<ApprovalRequest> {
-        self.monitor.pending_approvals()
-    }
-
-    /// Resolve a pending approval request by `approval_id`.
-    pub fn resolve_approval(&self, approval_id: u64, decision: ApprovalDecision) -> bool {
-        self.monitor.resolve_approval(approval_id, decision)
-    }
-
-    /// Access the underlying host [`Monitor`] for advanced telemetry/approval integration.
-    pub fn monitor(&self) -> &Arc<Monitor> {
-        &self.monitor
-    }
-
     /// Gracefully power off the guest Linux kernel and flush persistent disks.
     pub fn shutdown(&self) {
-        if self.is_paused() || !self.monitor.pending_approvals().is_empty() {
-            self.state.trigger_exit(0);
-        }
         if !self.state.exited.load(Ordering::SeqCst) {
             let has_writable_disk = self.state.disks.iter().any(|d| !d.read_only);
             let mut opts = if has_writable_disk {
@@ -3151,9 +2739,6 @@ impl Vm {
         }
         self.state.stop_workers(0);
         self.vsock.wait_handlers(Duration::from_millis(500));
-        for (_, stream) in self.state.console_clients.lock().unwrap().drain(..) {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-        }
         for d in &self.state.disks {
             let _ = d.flush();
         }
@@ -3214,7 +2799,6 @@ mod tests {
         let path = temp.path().join("small.ukram");
         let snap = RamSnapshot {
             base_config: VmConfig::default(),
-            vmi_offsets: None,
             memory_bytes: 48 << 20,
             monotonic_ns: 0,
             vsock_init: None,
@@ -3239,16 +2823,13 @@ mod tests {
         if !cached.join("unkernel.wasm").is_file() || !cached.join("alpine.erofs").is_file() {
             return Ok(());
         }
-        for (cpus, paused) in [(1, false), (2, false), (2, true)] {
+        for cpus in [1, 2] {
             let vm = Vm::boot(VmConfig {
                 offline: true,
                 cpus,
                 ..VmConfig::default()
             })?;
             let state = Arc::downgrade(&vm.state);
-            if paused {
-                assert!(vm.pause());
-            }
             vm.shutdown();
             drop(vm);
             assert!(
@@ -3276,45 +2857,13 @@ mod tests {
         assert_eq!(rw.host_path, PathBuf::from("./work"));
         assert_eq!(rw.guest_path, "/workspace");
         assert!(!rw.read_only);
-        assert!(!rw.copy_on_write);
 
         let ro = MountSpec::parse("/tmp/src:/mnt/src:ro").unwrap();
         assert!(ro.read_only);
-        assert!(!ro.copy_on_write);
         assert_eq!(ro.guest_path, "/mnt/src");
-
-        let cow = MountSpec::parse("/tmp/src:/workspace:cow").unwrap();
-        assert!(!cow.read_only);
-        assert!(cow.copy_on_write);
-        assert_eq!(cow.guest_path, "/workspace");
-
-        let win_rw = MountSpec::parse(r"C:\work:/workspace").unwrap();
-        assert_eq!(win_rw.host_path, PathBuf::from(r"C:\work"));
-        assert_eq!(win_rw.guest_path, "/workspace");
-        assert!(!win_rw.read_only);
-        assert!(!win_rw.copy_on_write);
-
-        let win_ro = MountSpec::parse("C:/Users/me/repo:/workspace:ro").unwrap();
-        assert_eq!(win_ro.host_path, PathBuf::from("C:/Users/me/repo"));
-        assert_eq!(win_ro.guest_path, "/workspace");
-        assert!(win_ro.read_only);
-        assert!(!win_ro.copy_on_write);
-
-        let win_cow = MountSpec::parse(r"C:\work:/workspace:cow").unwrap();
-        assert_eq!(win_cow.host_path, PathBuf::from(r"C:\work"));
-        assert_eq!(win_cow.guest_path, "/workspace");
-        assert!(!win_cow.read_only);
-        assert!(win_cow.copy_on_write);
-
-        let win_verbatim = MountSpec::parse(r"\\?\C:\work:/workspace:rw").unwrap();
-        assert_eq!(win_verbatim.host_path, PathBuf::from(r"\\?\C:\work"));
-        assert_eq!(win_verbatim.guest_path, "/workspace");
-        assert!(!win_verbatim.read_only);
-        assert!(!win_verbatim.copy_on_write);
 
         assert!(MountSpec::parse("/only-one").is_err());
         assert!(MountSpec::parse("a:b:invalid").is_err());
-        assert!(MountSpec::parse(r"C:\only-drive").is_err());
     }
 
     #[test]
@@ -3327,7 +2876,6 @@ mod tests {
                 memory_mib: 512,
                 ..VmConfig::default()
             },
-            vmi_offsets: None,
             memory_bytes: 512 << 20,
             monotonic_ns: 0,
             vsock_init: None,
@@ -3355,12 +2903,9 @@ mod tests {
     }
 
     #[test]
-    fn mem_read_aligned_bulk_and_console_stdin_cap() -> Result<()> {
+    fn mem_read_aligned_bulk() -> Result<()> {
         let engine = shared_engine()?;
         let memory = SharedMemory::new(&engine, MemoryType::shared(2, 2))?;
-        let pause = PauseController::new(engine.clone());
-        let monitor = Monitor::new(MonitorConfig::default(), pause.clone());
-        let vmi = VmiTracker::new(memory.clone(), 2 * 65536);
         let (workers, workers_done) = mpsc::channel();
         let state = VmState {
             engine: engine.clone(),
@@ -3374,21 +2919,14 @@ mod tests {
             initrd: Arc::new(Vec::new()),
             disks: Vec::new(),
             forward_console: false,
-            console_clients: Mutex::new(Vec::new()),
-            time_warp: false,
-            virtual_offset_ns: AtomicU64::new(0),
             vm_deadline: None,
             ram_restore: false,
             pending_snapshot: Mutex::new(None),
             irq_addr: AtomicUsize::new(0),
             cpus: Vec::new(),
             switches: AtomicI32::new(0),
-            wake_mu: Mutex::new(VecDeque::new()),
             open_files: Mutex::new(HashMap::new()),
             vsock: Mutex::new(None),
-            pause,
-            monitor,
-            vmi,
             last_monotonic_ns: AtomicU64::new(0),
             workers: Mutex::new(Some(Arc::new(workers))),
             workers_done: Mutex::new(workers_done),
@@ -3413,23 +2951,16 @@ mod tests {
             }
         }
 
-        // Verify console stdin buffer caps at MAX_CONSOLE_STDIN_BYTES (64 KiB).
-        let big = vec![b'A'; MAX_CONSOLE_STDIN_BYTES + 4096];
-        state.push_console_input(&big);
-        assert_eq!(state.wake_mu.lock().unwrap().len(), MAX_CONSOLE_STDIN_BYTES);
-        state.push_console_input(b"extra");
-        assert_eq!(state.wake_mu.lock().unwrap().len(), MAX_CONSOLE_STDIN_BYTES);
         Ok(())
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn sandboxed_vm_preserves_caller_thread_and_allows_cow_commit() -> Result<()> {
+    fn sandboxed_vm_preserves_caller_thread() -> Result<()> {
         let cached = default_cache_dir().join(format!("v{DEFAULT_UNKERNEL_VERSION}"));
         if !cached.join("unkernel.wasm").is_file() || !cached.join("alpine.erofs").is_file() {
             return Ok(());
         }
-        let work_dir = tempfile::tempdir()?;
         let outside_dir = tempfile::tempdir()?;
         let outside_file = outside_dir.path().join("probe.txt");
         std::fs::write(&outside_file, b"caller-ok")?;
@@ -3437,12 +2968,6 @@ mod tests {
         let vm = Vm::boot(VmConfig {
             offline: true,
             sandbox: true,
-            mounts: vec![MountSpec {
-                host_path: work_dir.path().to_path_buf(),
-                guest_path: "/work".to_string(),
-                read_only: false,
-                copy_on_write: true,
-            }],
             ..VmConfig::default()
         })?;
         let st = vm.sandbox_status().clone();
@@ -3453,17 +2978,9 @@ mod tests {
             );
         }
 
-        // Caller thread must remain unrestricted so host file operations & :cow commit succeed.
+        // Caller thread must remain unrestricted.
         assert_eq!(std::fs::read(&outside_file)?, b"caller-ok");
 
-        let res = vm.exec(&ExecOptions::shell("echo sandbox-cow > /work/out.txt"))?;
-        assert_eq!(res.exit_code, Some(0));
-        let diff = vm.commit_workspace("/work")?;
-        assert_eq!(diff.created, vec!["out.txt"]);
-        assert_eq!(
-            std::fs::read_to_string(work_dir.path().join("out.txt"))?.trim(),
-            "sandbox-cow"
-        );
         vm.shutdown();
         Ok(())
     }

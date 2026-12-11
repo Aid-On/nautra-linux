@@ -1,7 +1,7 @@
 //! Artifact resolution, pinned HTTPS download with SHA-256 verification, native `kwpatch`
 //! unpacking, and on-disk AOT compilation caching.
 
-use crate::kwpatch::BundleParts;
+use crate::host::kwpatch::BundleParts;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -9,8 +9,9 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use wasmtime::error::Context;
-use wasmtime::{Engine, Module, Result, bail, format_err};
+use wasmtime::{bail, format_err, Engine, Module, Result};
 
+#[path = "cache/native.rs"]
 mod native;
 
 /// Pinned upstream `unkernel` release verified with this host ABI.
@@ -85,13 +86,6 @@ fn distro_base_url(version: &str, base_override: Option<&str>) -> String {
         return format!("{base}/v{version}/");
     }
     format!("https://github.com/{RELEASE_REPO}/releases/download/v{version}/")
-}
-
-fn freebsd_base_url(base_override: Option<&str>) -> String {
-    if let Some(base) = base_override {
-        return format!("{base}/freebsd/");
-    }
-    "https://freebsd.deglitch.com/".to_string()
 }
 
 fn validate_version(version: &str) -> Result<()> {
@@ -171,46 +165,46 @@ pub struct ResolvedArtifacts {
 
 /// Default cache root (`$UNKERNEL_RS_CACHE_DIR` -> `$XDG_CACHE_HOME/unkernel-rs` -> `~/.cache/unkernel-rs` -> `%LOCALAPPDATA%\unkernel-rs\cache`).
 pub fn default_cache_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("UNKERNEL_RS_CACHE_DIR")
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir);
+    if let Ok(dir) = std::env::var("UNKERNEL_RS_CACHE_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
     }
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && Path::new(&xdg).is_absolute()
-    {
-        return PathBuf::from(xdg).join("unkernel-rs");
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if Path::new(&xdg).is_absolute() {
+            return PathBuf::from(xdg).join("unkernel-rs");
+        }
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        return PathBuf::from(home).join(".cache").join("unkernel-rs");
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".cache").join("unkernel-rs");
+        }
     }
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
-        && !local_app_data.is_empty()
-    {
-        return PathBuf::from(local_app_data)
-            .join("unkernel-rs")
-            .join("cache");
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        if !local_app_data.is_empty() {
+            return PathBuf::from(local_app_data)
+                .join("unkernel-rs")
+                .join("cache");
+        }
     }
-    if let Ok(profile) = std::env::var("USERPROFILE")
-        && !profile.is_empty()
-    {
-        return PathBuf::from(profile).join(".cache").join("unkernel-rs");
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.is_empty() {
+            return PathBuf::from(profile).join(".cache").join("unkernel-rs");
+        }
     }
     std::env::temp_dir().join("unkernel-rs-cache")
 }
 
 fn upstream_unkernel_cache_root() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("UNKERNEL_CACHE_DIR")
-        && !dir.is_empty()
-    {
-        return Some(PathBuf::from(dir));
+    if let Ok(dir) = std::env::var("UNKERNEL_CACHE_DIR") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir));
+        }
     }
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && Path::new(&xdg).is_absolute()
-    {
-        return Some(PathBuf::from(xdg).join("unkernel"));
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if Path::new(&xdg).is_absolute() {
+            return Some(PathBuf::from(xdg).join("unkernel"));
+        }
     }
     std::env::var("HOME")
         .ok()
@@ -346,10 +340,10 @@ fn download_to_file(
                     out.write_all(&buf[..n])?;
                     hasher.update(&buf[..n]);
                 }
-                if let Some(expected) = expected_size
-                    && size != expected
-                {
-                    bail!("{url}: downloaded {size} bytes, expected {expected}");
+                if let Some(expected) = expected_size {
+                    if size != expected {
+                        bail!("{url}: downloaded {size} bytes, expected {expected}");
+                    }
                 }
                 out.flush()?;
 
@@ -405,12 +399,12 @@ fn resolve_bundle(
         }
         return Ok((p.to_path_buf(), None));
     }
-    if let Ok(env_path) = std::env::var("UNKERNEL_BUNDLE_PATH")
-        && !env_path.is_empty()
-    {
-        let p = PathBuf::from(env_path);
-        if p.exists() {
-            return Ok((p, None));
+    if let Ok(env_path) = std::env::var("UNKERNEL_BUNDLE_PATH") {
+        if !env_path.is_empty() {
+            let p = PathBuf::from(env_path);
+            if p.exists() {
+                return Ok((p, None));
+            }
         }
     }
 
@@ -610,90 +604,6 @@ fn fetch_distro_entry(base: &str, name: &str) -> Result<DistroEntry> {
     Ok(entry)
 }
 
-fn prepare_freebsd_artifacts(
-    engine: &Engine,
-    cache_root: &Path,
-    offline: bool,
-    epoch_enabled: bool,
-    cache_mode: KernelCacheMode,
-) -> Result<ResolvedArtifacts> {
-    let base_override = artifact_base_url()?;
-    let freebsd_base = freebsd_base_url(base_override.as_deref());
-    let fb_dir = cache_root.join("freebsd");
-    fs::create_dir_all(&fb_dir).with_context(|| format!("mkdir {}", fb_dir.display()))?;
-    let kernel_path = fb_dir.join("freebsd.wasm");
-    let root_path = fb_dir.join("freebsd-minimal.uzip");
-
-    // FreeBSD build published 2026-12-04, stass/freebsd-src-wasm@6fb6d500.
-    const KERNEL_SHA: &str = "47269b8784341b764df49efb7e4571ecfd7abcd63d2b7f7afd45688e90ae32d7";
-    const ROOT_SHA: &str = "a1934b33d607369e7aa240028a41a47f91f6b5c8dff23772d4c31a2c17c07334";
-    const KERNEL_SIZE: u64 = 5_067_664;
-    for (path, filename, sha, size) in [
-        (
-            &kernel_path,
-            "kernel-47269b8784341b76.wasm",
-            KERNEL_SHA,
-            KERNEL_SIZE,
-        ),
-        (
-            &root_path,
-            "minimal-a1934b33d607369e.uzip",
-            ROOT_SHA,
-            52_621_312,
-        ),
-    ] {
-        if fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
-            && sha256_file(path).is_ok_and(|digest| digest == sha)
-        {
-            continue;
-        }
-        if offline {
-            bail!(
-                "verified FreeBSD artifact missing at {} in offline mode",
-                path.display()
-            );
-        }
-        download_to_file(
-            &[format!("{freebsd_base}{filename}")],
-            path,
-            sha,
-            Some(size),
-        )?;
-    }
-
-    let t0 = Instant::now();
-    let cwasm_name = format!(
-        "freebsd-{KERNEL_SHA}-wt48-mg1-{}-ep{}.cwasm",
-        std::env::consts::ARCH,
-        if epoch_enabled { 1 } else { 0 }
-    );
-    let cwasm_path = fb_dir.join(cwasm_name);
-    let (module, from_cwasm_cache) = load_or_compile(engine, &cwasm_path, cache_mode, || {
-        let mut raw = Vec::new();
-        File::open(&kernel_path)?
-            .take(KERNEL_SIZE + 1)
-            .read_to_end(&mut raw)?;
-        if raw.len() as u64 != KERNEL_SIZE || sha256_hex(&raw) != KERNEL_SHA {
-            bail!("FreeBSD kernel checksum mismatch");
-        }
-        let patched = crate::kwpatch::ensure_mutable_globals_exported(&raw)?;
-        Module::new(engine, patched)
-    })?;
-
-    Ok(ResolvedArtifacts {
-        module,
-        from_cwasm_cache,
-        load_ms: t0.elapsed().as_millis() as u64,
-        initrd: Vec::new(),
-        datadisk_template: Vec::new(),
-        cmdline: "vfs.root.mountfrom=ufs:/dev/kwblk0.uzip".to_string(),
-        distro_disk: Some(open_distro_disk(&root_path, Some(ROOT_SHA))?),
-        distro_path: Some(root_path),
-        cache_dir: fb_dir,
-        cwasm_path,
-    })
-}
-
 /// Load (or unpack + Cranelift-compile + cache) the SMP Wasm module, initrd, cmdline, and distro.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_artifacts(
@@ -737,15 +647,8 @@ pub fn prepare_artifacts_for_cpus(
     cpus: u32,
 ) -> Result<ResolvedArtifacts> {
     validate_version(version)?;
-    if !(1..=crate::host::MAX_VCPUS).contains(&cpus) {
+    if !(1..=crate::host::vm::MAX_VCPUS).contains(&cpus) {
         bail!("unsupported vCPU count {cpus}");
-    }
-    if cpus > 1 && distro_name == Some("freebsd") {
-        bail!("multiple vCPUs require the Linux SMP kernel");
-    }
-    if bundle_override.is_none() && distro_file_override.is_none() && distro_name == Some("freebsd")
-    {
-        return prepare_freebsd_artifacts(engine, cache_root, offline, epoch_enabled, cache_mode);
     }
     let ver_dir = cache_root.join(format!("v{version}"));
     fs::create_dir_all(&ver_dir).with_context(|| format!("mkdir {}", ver_dir.display()))?;
@@ -786,8 +689,8 @@ pub fn prepare_artifacts_for_cpus(
     ));
     let parts = BundleParts::parse(&bundle_bytes)?;
     let (module, from_cwasm_cache) = load_or_compile(engine, &cwasm_path, cache_mode, || {
-        let wasm = crate::kwpatch::ensure_mutable_globals_exported(&parts.smp_kernel()?)?;
-        let wasm = crate::kernel_wait::interruptible_kernel(&wasm)?;
+        let wasm = crate::host::kwpatch::ensure_mutable_globals_exported(&parts.smp_kernel()?)?;
+        let wasm = crate::host::kernel_wait::interruptible_kernel(&wasm)?;
         Module::new(engine, wasm)
     })?;
     if smp && module.get_export("kw_secondary_entry").is_none() {
@@ -833,10 +736,10 @@ fn load_or_compile(
     let Some(key) = native::key_for(cache_path) else {
         return Ok((compile()?, false));
     };
-    if mode == KernelCacheMode::Reuse
-        && let Some(module) = native::load(engine, cache_path, &key)
-    {
-        return Ok((module, true));
+    if mode == KernelCacheMode::Reuse {
+        if let Some(module) = native::load(engine, cache_path, &key) {
+            return Ok((module, true));
+        }
     }
     let module = compile()?;
     if let Ok(serialized) = module.serialize() {
@@ -858,7 +761,7 @@ mod tests {
         let image = open_distro_disk(&path, Some(&digest))?;
         fs::write(&path, b"modified")?;
         let mut data = [0; 8];
-        crate::disk::file_read_exact_at(&image, &mut data, 0)?;
+        crate::host::disk::file_read_exact_at(&image, &mut data, 0)?;
         assert_eq!(&data, b"original");
         assert!(open_distro_disk(&path, Some(&digest)).is_err());
         Ok(())
@@ -945,10 +848,6 @@ mod tests {
         assert_eq!(
             distro_base_url("1.2.3", base),
             "https://mirror.internal/unkernel/v1.2.3/"
-        );
-        assert_eq!(
-            freebsd_base_url(base),
-            "https://mirror.internal/unkernel/freebsd/"
         );
         assert_eq!(bundle_urls("1.2.3", None).len(), 2);
         Ok(())

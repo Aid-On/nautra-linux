@@ -1,13 +1,13 @@
 //! Structured `exec` and interactive PTY client speaking `unkernel`'s `kwtty` binary protocol
 //! over virtio-vsock port `1022`.
 
-use crate::vsock::{VsockHost, VsockStream};
+use crate::host::vsock::{VsockHost, VsockStream};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use wasmtime::{Result, bail, format_err};
+use wasmtime::{bail, format_err, Result};
 
 pub const TTY_PORT: u32 = 1022;
 const TTY_VERSION: u16 = 1;
@@ -375,12 +375,13 @@ pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<Exe
         .spawn(move || {
             if let Some(bytes) = stdin_data {
                 for chunk in bytes.chunks(TTY_MAX_WRITE) {
-                    if let Ok(frame) = encode_frame(FRAME_DATA, 0, chunk)
-                        && tx_stream
+                    if let Ok(frame) = encode_frame(FRAME_DATA, 0, chunk) {
+                        if tx_stream
                             .write_all_deadline(&frame, Some(deadline))
                             .is_err()
-                    {
-                        return;
+                        {
+                            return;
+                        }
                     }
                 }
             }
@@ -535,10 +536,10 @@ pub fn run_interactive_pty(
                 if n == 0 {
                     break;
                 }
-                if let Ok(frame) = encode_frame(FRAME_DATA, 0, &buf[..n])
-                    && tx_stream.write_all_deadline(&frame, None).is_err()
-                {
-                    break;
+                if let Ok(frame) = encode_frame(FRAME_DATA, 0, &buf[..n]) {
+                    if tx_stream.write_all_deadline(&frame, None).is_err() {
+                        break;
+                    }
                 }
             }
         })
@@ -615,10 +616,10 @@ pub fn run_stdio_pipes(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<i32
                 if n == 0 {
                     break;
                 }
-                if let Ok(frame) = encode_frame(FRAME_DATA, 0, &buf[..n])
-                    && tx_stream.write_all_deadline(&frame, None).is_err()
-                {
-                    return;
+                if let Ok(frame) = encode_frame(FRAME_DATA, 0, &buf[..n]) {
+                    if tx_stream.write_all_deadline(&frame, None).is_err() {
+                        return;
+                    }
                 }
             }
             if let Ok(eof) = encode_frame(FRAME_STDIN_EOF, 0, &[]) {
@@ -669,7 +670,7 @@ pub fn run_stdio_pipes(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<i32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vsock::VSOCK_HEADER_SIZE;
+    use crate::host::vsock::VSOCK_HEADER_SIZE;
 
     fn make_vsock_pkt(src_port: u32, dst_port: u32, op: u16, payload: &[u8]) -> Vec<u8> {
         let mut pkt = vec![0u8; VSOCK_HEADER_SIZE + payload.len()];

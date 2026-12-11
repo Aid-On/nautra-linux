@@ -14,7 +14,20 @@ native = ["."]
 allow = ["FS.read", "FS.write"]
 fs = { read = ["/tmp"], write = ["/tmp"] }
 
+# Cargo.toml has the same ones, to test native/ by itself.
 [native-deps]
-cap-std = "4.0.3"
 cap-fs-ext = "=4.0.3"
+cap-std = "4.0.3"
+clap = { version = "4.5", features = ["derive"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
+ring = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+url = "2.5"
+wasm-encoder = { version = "0.254.2", default-features = false, features = ["std", "wasmparser"] }
+wasmparser = { version = "0.254.2", default-features = false, features = ["std"] }
+wasmtime = { version = "48.0.10", default-features = false, features = ["cranelift", "parallel-compilation", "runtime", "std", "threads"] }

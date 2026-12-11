@@ -6,13 +6,14 @@
 //! `Store`s using a lock-free epoch check on task resume.
 
 use serde::Serialize;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use wasmtime::{
-    AsContextMut, Engine, Extern, Instance, Module, Ref, Result, SharedMemory, Table, Val,
-    format_err,
+    format_err, AsContextMut, Engine, Extern, Instance, Module, Ref, Result, SharedMemory, Table,
+    Val,
 };
 
 // Matches upstream `JitHost` capability bitmask (`core.mjs`)
@@ -190,14 +191,15 @@ impl SharedJitState {
                 Some(module) => {
                     // JIT is an optional speedup: if instantiation fails (e.g. Store instance cap),
                     // keep the safe interpreter fallback entry rather than trapping the kernel task.
-                    if self.budget.lock().unwrap().instance()
-                        && let Ok(func) =
-                            instantiate_jit_module(&mut store, engine, memory, table, &module)
-                    {
-                        if !task_jit.saved_originals.contains_key(&slot)
-                            && let Some(orig) = table.get(&mut store, idx)
-                        {
-                            task_jit.saved_originals.insert(slot, orig);
+                    let allowed = self.budget.lock().unwrap().instance();
+                    let made = allowed.then(|| {
+                        instantiate_jit_module(&mut store, engine, memory, table, &module)
+                    });
+                    if let Some(Ok(func)) = made {
+                        if let Entry::Vacant(original) = task_jit.saved_originals.entry(slot) {
+                            if let Some(orig) = table.get(&mut store, idx) {
+                                original.insert(orig);
+                            }
                         }
                         let _ = table.set(&mut store, idx, Ref::Func(Some(func)));
                     } else if let Some(orig) = task_jit.saved_originals.remove(&slot) {
@@ -283,10 +285,10 @@ impl SharedJitState {
                 let _ = func.call(&mut store, &args, &mut results);
             }
 
-            if !task_jit.saved_originals.contains_key(&slot)
-                && let Some(orig) = table.get(&mut store, idx)
-            {
-                task_jit.saved_originals.insert(slot, orig);
+            if let Entry::Vacant(original) = task_jit.saved_originals.entry(slot) {
+                if let Some(orig) = table.get(&mut store, idx) {
+                    original.insert(orig);
+                }
             }
             table.set(&mut store, idx, Ref::Func(Some(func)))?;
 
@@ -344,23 +346,23 @@ impl SharedJitState {
         if !self.enabled {
             return;
         }
-        if let Some(table) = task_jit.table
-            && let Some(orig) = task_jit.saved_originals.remove(&slot)
-        {
-            let _ = table.set(&mut store, slot as u64, orig);
+        if let Some(table) = task_jit.table {
+            if let Some(orig) = task_jit.saved_originals.remove(&slot) {
+                let _ = table.set(&mut store, slot as u64, orig);
+            }
         }
         let mut inner = self.inner.lock().unwrap();
-        if let Some(entry) = inner.slots.get_mut(&slot)
-            && entry.module.is_some()
-        {
-            let next_ep = self.epoch.load(Ordering::Relaxed) + 1;
-            entry.module = None;
-            entry.epoch = next_ep;
-            inner.live_slots = inner.live_slots.saturating_sub(1);
-            inner.stats.freed += 1;
-            inner.stats.live = inner.live_slots as u64;
-            self.epoch.store(next_ep, Ordering::Release);
-            task_jit.synced_epoch = next_ep;
+        if let Some(entry) = inner.slots.get_mut(&slot) {
+            if entry.module.is_some() {
+                let next_ep = self.epoch.load(Ordering::Relaxed) + 1;
+                entry.module = None;
+                entry.epoch = next_ep;
+                inner.live_slots = inner.live_slots.saturating_sub(1);
+                inner.stats.freed += 1;
+                inner.stats.live = inner.live_slots as u64;
+                self.epoch.store(next_ep, Ordering::Release);
+                task_jit.synced_epoch = next_ep;
+            }
         }
     }
 }

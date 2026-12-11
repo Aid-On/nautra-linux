@@ -18,12 +18,6 @@ fn sf_open(share: Int, path: String, how: Int, mode: Int) -> Int
 @extern(rs, "share_files", "sf_close")
 fn sf_close(file: Int) -> Int
 
-@extern(rs, "share_files", "sf_read")
-fn sf_read(file: Int, offset: Int, count: Int) -> Bytes
-
-@extern(rs, "share_files", "sf_write")
-fn sf_write(file: Int, offset: Int, frame: Bytes, from: Int) -> Int
-
 @extern(rs, "share_files", "sf_sync")
 fn sf_sync(file: Int) -> Int
 
@@ -97,11 +91,6 @@ fn stat_file(file: Int) -> Result[Facts, Int] = facts(sf_stat_file(file))
 fn open(share: Int, path: String, how: Int, mode: Int) -> Result[Int, Int] = done(sf_open(share, path, how, mode))
 
 fn close(file: Int) -> Int = sf_close(file)
-
-fn read(file: Int, offset: Int, count: Int) -> Result[Bytes, Int] = got(sf_read(file, offset, count))
-
-// Writes what is in `frame` after `from`.
-fn write(file: Int, offset: Int, frame: Bytes, from: Int) -> Result[Int, Int] = done(sf_write(file, offset, frame, from))
 
 fn sync(file: Int) -> Result[Int, Int] = done(sf_sync(file))
 
