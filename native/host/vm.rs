@@ -2239,7 +2239,7 @@ fn run_forked_task(
 ///
 /// Sharing one `Engine` across boots/branches avoids repeated Cranelift/runtime initialization
 /// and allows compiled `Module`s to be reused directly from memory.
-fn shared_engine() -> Result<Engine> {
+pub(crate) fn shared_engine() -> Result<Engine> {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
     if let Some(eng) = ENGINE.get() {
         return Ok(eng.clone());
@@ -2250,6 +2250,10 @@ fn shared_engine() -> Result<Engine> {
     wt_cfg.wasm_multi_memory(false);
     wt_cfg.wasm_simd(true);
     wt_cfg.epoch_interruption(true);
+    // Nothing here unwinds through a guest's code: wasmtime walks its own frames without this.
+    // Each block that is compiled would be entered in the C runtime's list of unwind tables, by
+    // several threads, and glibc's ends the process over it.
+    wt_cfg.native_unwind_info(false);
     let eng = Engine::new(&wt_cfg)?;
     Ok(ENGINE.get_or_init(|| eng).clone())
 }
