@@ -32,9 +32,9 @@ serde_json = "1.0"
 tempfile = "3"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 url = "2.5"
-wasm-encoder = { version = "0.254.2", default-features = false, features = ["std", "wasmparser"] }
-wasmparser = { version = "0.254.2", default-features = false, features = ["std"] }
-wasmtime = { version = "48.0.10", default-features = false, features = ["cranelift", "parallel-compilation", "runtime", "std", "threads"] }
+wasm-encoder = { version = "0.258.3", default-features = false, features = ["std", "wasmparser"] }
+wasmparser = { version = "0.258.3", default-features = false, features = ["std"] }
+wasmtime = { version = "49.0.4", default-features = false, features = ["cranelift", "parallel-compilation", "runtime", "std", "threads"] }
 
 
 [dev-dependencies]
