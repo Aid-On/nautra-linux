@@ -178,6 +178,20 @@ fn a_guest_may_write_as_much_as_its_disk_says_is_free() {
 }
 
 #[test]
+fn a_command_may_take_longer_than_half_a_minute() {
+    let ended = program()
+        .args(["exec", "--offline", "--", "sh", "-c", "sleep 33; echo done"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        (ended.status.code(), ended.stdout),
+        (Some(0), b"done\n".to_vec()),
+        "{}",
+        String::from_utf8_lossy(&ended.stderr)
+    );
+}
+
+#[test]
 fn the_exit_code_is_the_guests() {
     let ended = program()
         .args(["exec", "--offline", "--", "sh", "-c", "exit 7"])
