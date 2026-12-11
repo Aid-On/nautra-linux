@@ -2,7 +2,7 @@ use crate::host::cache::{default_cache_dir, prepare_artifacts_for_cpus, KernelCa
 use crate::host::vm::shared_engine;
 use crate::host::{ExecOptions, MountSpec, RamSnapshot, Vm, VmConfig};
 use clap::{Args, Parser, Subcommand};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use wasmtime::{bail, Result};
@@ -205,6 +205,19 @@ enum Commands {
         #[command(flatten)]
         program: Program,
     },
+    /// Go on from a checkpoint with a program it left waiting on a vsock port, whose stream is
+    /// joined to this process's standard input and output. It ends when that program closes it
+    Join {
+        #[command(flatten)]
+        machine: Machine,
+        /// What `checkpoint` wrote. --mem and --cpus bound what it may take, and --disk and
+        /// --distro are as they were for `checkpoint`
+        #[arg(long)]
+        from: PathBuf,
+        /// The port the program waits on
+        #[arg(long)]
+        port: u32,
+    },
     /// Boot, run a program to its end, and write the guest to a file as it then is, with what
     /// the program left running
     Checkpoint {
@@ -216,6 +229,9 @@ enum Commands {
         /// The guest user the program runs as
         #[arg(short = 'u', long)]
         user: Option<String>,
+        /// Give the program this process's standard input
+        #[arg(short = 'i', long)]
+        stdin: bool,
         /// The program and its arguments; none leaves the guest as it boots
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
@@ -235,12 +251,18 @@ pub(super) fn run() -> i32 {
             from,
             program,
         } => pipe(&machine, from.path.as_deref(), &program),
+        Commands::Join {
+            machine,
+            from,
+            port,
+        } => join(&machine, &from, port),
         Commands::Checkpoint {
             machine,
             output,
             user,
+            stdin,
             cmd,
-        } => checkpoint(&machine, &output, user, &cmd),
+        } => checkpoint(&machine, &output, user, stdin, &cmd),
     };
     match ended {
         Ok(code) => code.clamp(0, 255),
@@ -290,10 +312,18 @@ fn pipe(machine: &Machine, from: Option<&Path>, program: &Program) -> Result<i32
     Ok(code)
 }
 
+fn join(machine: &Machine, from: &Path, port: u32) -> Result<i32> {
+    let vm = machine.start(Some(from))?;
+    vm.join_stdio(port)?;
+    vm.shutdown();
+    Ok(0)
+}
+
 fn checkpoint(
     machine: &Machine,
     output: &Path,
     user: Option<String>,
+    stdin: bool,
     cmd: &[String],
 ) -> Result<i32> {
     machine.must_have_the_pinned_kernel()?;
@@ -308,6 +338,11 @@ fn checkpoint(
         let mut options = ExecOptions::new(program, arguments);
         options.user = user;
         options.timeout_ms = None;
+        if stdin {
+            let mut given = Vec::new();
+            io::stdin().lock().read_to_end(&mut given)?;
+            options.stdin = Some(given);
+        }
         let ended = vm.exec(&options)?;
         io::stderr().lock().write_all(&ended.stderr)?;
         if ended.exit_code != Some(0) {

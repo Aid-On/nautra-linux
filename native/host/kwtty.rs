@@ -208,21 +208,23 @@ fn read_frame(stream: &VsockStream, deadline: Option<Instant>) -> io::Result<(u8
 }
 
 fn connect_kwtty_retry(vsock: &Arc<VsockHost>, deadline: Instant) -> Result<VsockStream> {
+    connect_retry(vsock, TTY_PORT, deadline)
+}
+
+fn connect_retry(vsock: &Arc<VsockHost>, port: u32, deadline: Instant) -> Result<VsockStream> {
     loop {
         let now = Instant::now();
         if now >= deadline {
-            bail!("kwtty: timed out waiting for guest terminal server on vsock port {TTY_PORT}");
+            bail!("kwtty: timed out waiting for a guest program on vsock port {port}");
         }
         let rem = deadline - now;
-        match vsock.connect(TTY_PORT, rem) {
+        match vsock.connect(port, rem) {
             Ok(stream) => return Ok(stream),
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
                 let sleep_for = Duration::from_millis(1)
                     .min(deadline.saturating_duration_since(Instant::now()));
                 if sleep_for.is_zero() {
-                    bail!(
-                        "kwtty: timed out waiting for guest terminal server on vsock port {TTY_PORT}"
-                    );
+                    bail!("kwtty: timed out waiting for a guest program on vsock port {port}");
                 }
                 std::thread::sleep(sleep_for);
             }
@@ -583,6 +585,38 @@ pub fn run_interactive_pty(
     }
     stream.close();
     Ok(exit_code)
+}
+
+/// Joins this process's standard input and output to what listens on a guest's port.
+pub fn join_stdio(vsock: &Arc<VsockHost>, port: u32) -> Result<()> {
+    use std::io::{Read, Write};
+
+    let stream = connect_retry(vsock, port, Instant::now() + MOST_TO_START)?;
+    let to_guest = stream.clone();
+    std::thread::Builder::new()
+        .name("join-stdin".into())
+        .spawn(move || {
+            let mut stdin = io::stdin().lock();
+            let mut piece = vec![0u8; 64 << 10];
+            while let Ok(length @ 1..) = stdin.read(&mut piece) {
+                if to_guest.write_all_deadline(&piece[..length], None).is_err() {
+                    return;
+                }
+            }
+            to_guest.shutdown_write();
+        })?;
+    let mut piece = vec![0u8; 64 << 10];
+    let mut stdout = io::stdout().lock();
+    loop {
+        let length = stream.read_chunk(&mut piece, None)?;
+        if length == 0 {
+            break;
+        }
+        stdout.write_all(&piece[..length])?;
+        stdout.flush()?;
+    }
+    stream.close();
+    Ok(())
 }
 
 /// Raw non-PTY bidirectional stdio bridge over `kwtty` (`pipes = true`).
