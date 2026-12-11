@@ -9,7 +9,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        how: [beside, beside2, before, nojit]
+        how: [trace, short]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env: { GH_TOKEN: "${{ github.token }}" }
@@ -27,11 +27,13 @@ jobs:
           L=$(awk '{print "/nautra/layers/"$1}' list.txt)
           X=; [ ${{ matrix.how }} = nojit ] && X=--no-jit
           sysctl vm.max_map_count; ulimit -a | grep -i -E 'proc|open'
-          for i in 1 2 3 4 5 6; do
-            rm -f d.ext4; s=$(date +%s)
-            set +e
-            bin/nautra-linux exec $X --console --distro none --mem 512 --disk d.ext4 -m $PWD/blobs:/nautra/layers:ro -m $PWD/helper:/nautra/bin:ro -- /nautra/bin/nautra-guest unpack $L >o 2>e & p=$!
-            m=0; r=0; while kill -0 $p 2>/dev/null; do n=$(wc -l 2>/dev/null </proc/$p/maps || echo 0); k=$(awk '/VmRSS/{print int($2/1024)}' /proc/$p/status 2>/dev/null || echo 0); [ "${n:-0}" -gt $m ] && m=$n; [ "${k:-0}" -gt $r ] && r=$k; sleep 1; done
-            wait $p; c=$?
-            echo "RUN $i exit $c in $(( $(date +%s)-s )) s, maps $m, rss $r MiB"; [ $c = 0 ] || { echo "---"; tail -c 3000 e; echo; sudo dmesg | tail -5; }
-          done
+          if [ ${{ matrix.how }} = short ]; then
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+              bin/nautra-linux exec --distro none -- sh -c 'head -c 300000 /dev/urandom > /tmp/a; for i in 1 2 3; do gzip -c /tmp/a | gunzip | sha256sum; od -An -tx1 /tmp/a | sort | md5sum; awk "BEGIN { for (i = 0; i < 100000; i++) s += i % 7; print s }"; done > /dev/null; bzip2 -c /tmp/a | wc -c > /dev/null; exit 5'; echo "RUN short $i exit $?"
+            done
+          else
+            sudo apt-get install -y gdb >/dev/null 2>&1
+            for i in 1 2 3 4; do rm -f d.ext4
+              gdb -q -batch -ex "handle SIGSEGV SIGILL SIGFPE SIGBUS SIGTRAP nostop noprint pass" -ex run -ex "echo RUN trace\\n" -ex bt --args bin/nautra-linux exec --distro none --mem 512 --disk d.ext4 -m $PWD/blobs:/nautra/layers:ro -m $PWD/helper:/nautra/bin:ro -- /nautra/bin/nautra-guest unpack $L 2>&1 | grep -v "Thread" | tail -30
+            done
+          fi
