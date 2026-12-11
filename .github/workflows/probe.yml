@@ -26,7 +26,7 @@ jobs:
           bin/nautra-linux fetch --distro none
           L=$(awk '{print "/nautra/layers/"$1}' list.txt)
           X=; [ ${{ matrix.how }} = nojit ] && X=--no-jit
-          hew /proc/sys/vm/max_map_count; ulimit -a | grep -i -E 'proc|open'
+          sysctl vm.max_map_count; ulimit -a | grep -i -E 'proc|open'
           for i in 1 2 3 4 5 6; do
             rm -f d.ext4; s=$(date +%s)
             set +e
