@@ -7,9 +7,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use wasmtime::error::Context;
 use wasmtime::{bail, Result};
 
@@ -110,7 +110,140 @@ fn unpack_sparse(dest: &Path, reader: &mut impl Read) -> Result<(tempfile::Named
 }
 
 const MAX_DISK_SIZE: u64 = 64 << 30;
+const BLOCK: u64 = COW_BLOCK_SIZE as u64;
+/// What one guest may write over its disk: it is room on the host's disk.
+const MAX_WRITTEN_BLOCKS: u64 = (8 << 30) / BLOCK;
+/// What a checkpoint may have of it, since that is read into memory.
 const MAX_OVERLAY_BLOCKS: usize = (256 << 20) / COW_BLOCK_SIZE;
+
+/// What was written over a disk: a sparse file as large as the disk, and which of its blocks
+/// count. The others are the disk's own.
+struct Overlay {
+    file: File,
+    written: Vec<u64>,
+    count: u64,
+    size: u64,
+}
+
+impl Overlay {
+    fn new(directory: &Path, size: u64) -> Result<Self> {
+        fs::create_dir_all(directory)?;
+        let file = tempfile::tempfile_in(directory).with_context(|| {
+            format!("make a file for a disk's writes in {}", directory.display())
+        })?;
+        file.set_len(size.next_multiple_of(BLOCK))?;
+        Ok(Self {
+            file,
+            written: vec![0; size.div_ceil(BLOCK).div_ceil(64) as usize],
+            count: 0,
+            size,
+        })
+    }
+
+    fn has(&self, block: u64) -> bool {
+        self.written[(block / 64) as usize] & (1 << (block % 64)) != 0
+    }
+
+    fn mark(&mut self, block: u64) {
+        self.count += u64::from(!self.has(block));
+        self.written[(block / 64) as usize] |= 1 << (block % 64);
+    }
+
+    fn has_room(&self, mut blocks: RangeInclusive<u64>) -> io::Result<()> {
+        let room = MAX_WRITTEN_BLOCKS.saturating_sub(self.count);
+        let asked = blocks.end() - blocks.start() + 1;
+        if asked > room && blocks.by_ref().filter(|&block| !self.has(block)).count() as u64 > room {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "disk overlay is full",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads runs of blocks that are in the same file at once.
+    fn read(&self, base: &File, mut off: u64, mut dst: &mut [u8]) -> io::Result<()> {
+        while !dst.is_empty() {
+            let here = self.has(off / BLOCK);
+            let last = (off + dst.len() as u64 - 1) / BLOCK;
+            let end = (off / BLOCK + 1..=last)
+                .find(|&block| self.has(block) != here)
+                .map_or(off + dst.len() as u64, |block| block * BLOCK);
+            let (run, rest) = dst.split_at_mut((end - off) as usize);
+            file_read_exact_at(if here { &self.file } else { base }, run, off)?;
+            (off, dst) = (end, rest);
+        }
+        Ok(())
+    }
+
+    /// Has the disk's own bytes in a block that is about to be written in part.
+    fn fill(&mut self, base: &File, block: u64) -> io::Result<()> {
+        if !self.has(block) {
+            let from = block * BLOCK;
+            let mut bytes = vec![0; (self.size - from).min(BLOCK) as usize];
+            file_read_exact_at(base, &mut bytes, from)?;
+            file_write_all_at(&self.file, &bytes, from)?;
+            self.mark(block);
+        }
+        Ok(())
+    }
+
+    fn fill_ends(&mut self, base: &File, off: u64, end: u64) -> io::Result<()> {
+        if !off.is_multiple_of(BLOCK) {
+            self.fill(base, off / BLOCK)?;
+        }
+        if !end.is_multiple_of(BLOCK) && end != self.size {
+            self.fill(base, end / BLOCK)?;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, base: &File, off: u64, src: &[u8]) -> io::Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let end = off + src.len() as u64;
+        self.fill_ends(base, off, end)?;
+        file_write_all_at(&self.file, src, off)?;
+        (off / BLOCK..=(end - 1) / BLOCK).for_each(|block| self.mark(block));
+        Ok(())
+    }
+
+    /// A block that was not written yet is a hole, so it has zeroes already.
+    fn write_zeroes(&mut self, base: &File, off: u64, len: u64) -> io::Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = off + len;
+        self.fill_ends(base, off, end)?;
+        let zeros = [0; COW_BLOCK_SIZE];
+        for block in off / BLOCK..=(end - 1) / BLOCK {
+            if self.has(block) {
+                let (from, to) = (off.max(block * BLOCK), end.min((block + 1) * BLOCK));
+                file_write_all_at(&self.file, &zeros[..(to - from) as usize], from)?;
+            }
+            self.mark(block);
+        }
+        Ok(())
+    }
+
+    fn blocks(&self) -> Result<DirtyBlocks> {
+        if self.count > MAX_OVERLAY_BLOCKS as u64 {
+            bail!(
+                "the guest wrote {} MiB over its disk, and a checkpoint has room for {}",
+                (self.count * BLOCK) >> 20,
+                (MAX_OVERLAY_BLOCKS as u64 * BLOCK) >> 20
+            );
+        }
+        let mut blocks = DirtyBlocks::new();
+        for number in (0..self.size.div_ceil(BLOCK)).filter(|&number| self.has(number)) {
+            let mut block = [0; COW_BLOCK_SIZE];
+            file_read_exact_at(&self.file, &mut block, number * BLOCK)?;
+            blocks.insert(number, Arc::new(block));
+        }
+        Ok(blocks)
+    }
+}
 
 type DirtyBlocks = HashMap<u64, Arc<[u8; COW_BLOCK_SIZE]>>;
 
@@ -197,8 +330,8 @@ pub struct BlockDevice {
     pub read_only: bool,
     /// The guest's own disk, and not the one its system comes from.
     pub(crate) data: bool,
-    /// When `Some`, writes go to an in-memory 4 KiB copy-on-write overlay and never mutate `file`.
-    cow: Option<Mutex<DirtyBlocks>>,
+    /// When `Some`, writes go beside `file`, which stays as it is.
+    cow: Option<RwLock<Overlay>>,
 }
 
 impl BlockDevice {
@@ -214,8 +347,14 @@ impl BlockDevice {
         })
     }
 
-    /// Open a persistent data disk (read-write, read-only, or in-memory snapshot COW).
-    pub fn open_data_disk(path: &Path, read_only: bool, snapshot_cow: bool) -> Result<Self> {
+    /// Open a data disk: read-write, read-only, or with what is written kept beside it, in a file
+    /// in `writes_in` that has no name and goes with the guest.
+    pub fn open_data_disk(
+        path: &Path,
+        read_only: bool,
+        snapshot_cow: bool,
+        writes_in: &Path,
+    ) -> Result<Self> {
         let direct = !read_only && !snapshot_cow;
         let file = OpenOptions::new()
             .read(true)
@@ -229,7 +368,9 @@ impl BlockDevice {
             size,
             read_only: read_only && !snapshot_cow,
             data: true,
-            cow: snapshot_cow.then(Mutex::default),
+            cow: snapshot_cow
+                .then(|| Overlay::new(writes_in, size).map(RwLock::new))
+                .transpose()?,
         })
     }
 
@@ -248,13 +389,12 @@ impl BlockDevice {
 
     /// What was written over the disk so far. Fails when writes go to the disk itself.
     pub(crate) fn overlay(&self) -> Result<DiskOverlay> {
-        Ok(DiskOverlay {
-            base: self.identity()?,
-            blocks: self
-                .cow
-                .as_ref()
-                .map_or_else(DirtyBlocks::new, |cow| cow.lock().unwrap().clone()),
-        })
+        let base = self.identity()?;
+        let blocks = match &self.cow {
+            Some(cow) => cow.read().unwrap().blocks()?,
+            None => DirtyBlocks::new(),
+        };
+        Ok(DiskOverlay { base, blocks })
     }
 
     /// Put back what was written over this same disk.
@@ -263,7 +403,10 @@ impl BlockDevice {
             bail!("this is not the data disk the checkpoint was taken with");
         }
         if let Some(cow) = &self.cow {
-            *cow.lock().unwrap() = overlay.blocks.clone();
+            let mut cow = cow.write().unwrap();
+            for (&number, block) in &overlay.blocks {
+                cow.write(&self.file, number * BLOCK, &block[..])?;
+            }
         }
         Ok(())
     }
@@ -276,41 +419,18 @@ impl BlockDevice {
         }
     }
 
-    pub fn read_at(&self, mut off: u64, mut dst: &mut [u8]) -> std::io::Result<()> {
-        if let Some(cow_mu) = &self.cow {
-            let cow = cow_mu.lock().unwrap();
-            while !dst.is_empty() {
-                let blk_idx = off / COW_BLOCK_SIZE as u64;
-                let in_blk = (off % COW_BLOCK_SIZE as u64) as usize;
-                let take = (COW_BLOCK_SIZE - in_blk).min(dst.len());
-                if let Some(blk) = cow.get(&blk_idx) {
-                    dst[..take].copy_from_slice(&blk[in_blk..in_blk + take]);
-                } else {
-                    file_read_exact_at(&self.file, &mut dst[..take], off)?;
-                }
-                off += take as u64;
-                dst = &mut dst[take..];
-            }
-            Ok(())
-        } else {
-            file_read_exact_at(&self.file, dst, off)
+    pub fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        match &self.cow {
+            Some(cow) => cow.read().unwrap().read(&self.file, off, dst),
+            None => file_read_exact_at(&self.file, dst, off),
         }
     }
 
     pub fn write_at(&self, off: u64, src: &[u8]) -> std::io::Result<()> {
-        if self.read_only {
-            return Err(erofs_error());
-        }
-        if let Some(cow_mu) = &self.cow {
-            let mut cow = cow_mu.lock().unwrap();
-            self.check_write_range(off, src.len() as u64, Some(&cow))?;
-            self.write_cow(&mut cow, off, src)?;
-            Ok(())
-        } else {
-            let _writes = self.direct_writes.lock().unwrap();
-            self.check_write_range(off, src.len() as u64, None)?;
-            file_write_all_at(&self.file, src, off)
-        }
+        let whole = 0..src.len();
+        self.write_segments(off, src.len() as u64, &[whole], |from, chunk| {
+            chunk.copy_from_slice(&src[from..from + chunk.len()])
+        })
     }
 
     pub(crate) fn write_segments(
@@ -323,7 +443,7 @@ impl BlockDevice {
         if self.read_only {
             return Err(erofs_error());
         }
-        let mut cow = self.cow.as_ref().map(|overlay| overlay.lock().unwrap());
+        let mut cow = self.cow.as_ref().map(|overlay| overlay.write().unwrap());
         self.check_write_range(offset, bytes, cow.as_deref())?;
         let _direct = cow.is_none().then(|| self.direct_writes.lock().unwrap());
         let mut buf = vec![0; bytes.min(65536) as usize];
@@ -332,10 +452,9 @@ impl BlockDevice {
                 let count = (range.end - addr).min(buf.len());
                 let chunk = &mut buf[..count];
                 read(addr, chunk);
-                if let Some(cow) = &mut cow {
-                    self.write_cow(cow, offset, chunk)?;
-                } else {
-                    file_write_all_at(&self.file, chunk, offset)?;
+                match &mut cow {
+                    Some(cow) => cow.write(&self.file, offset, chunk)?,
+                    None => file_write_all_at(&self.file, chunk, offset)?,
                 }
                 offset += count as u64;
             }
@@ -343,58 +462,15 @@ impl BlockDevice {
         Ok(())
     }
 
-    fn write_cow(&self, cow: &mut DirtyBlocks, mut off: u64, mut src: &[u8]) -> io::Result<()> {
-        while !src.is_empty() {
-            let blk_idx = off / COW_BLOCK_SIZE as u64;
-            let in_blk = (off % COW_BLOCK_SIZE as u64) as usize;
-            let take = (COW_BLOCK_SIZE - in_blk).min(src.len());
-            let entry = match cow.entry(blk_idx) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    let mut buf = Box::new([0u8; COW_BLOCK_SIZE]);
-                    let blk_off = blk_idx * COW_BLOCK_SIZE as u64;
-                    let valid_len =
-                        ((self.size.saturating_sub(blk_off)) as usize).min(COW_BLOCK_SIZE);
-                    if valid_len > 0 {
-                        file_read_exact_at(&self.file, &mut buf[..valid_len], blk_off)?;
-                    }
-                    v.insert(Arc::from(buf))
-                }
-            };
-            Arc::make_mut(entry)[in_blk..in_blk + take].copy_from_slice(&src[..take]);
-            off += take as u64;
-            src = &src[take..];
-        }
-        Ok(())
-    }
-
-    fn check_write_range(&self, off: u64, len: u64, cow: Option<&DirtyBlocks>) -> io::Result<()> {
+    fn check_write_range(&self, off: u64, len: u64, cow: Option<&Overlay>) -> io::Result<()> {
         let end = off
             .checked_add(len)
             .filter(|&end| end <= self.size)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "write outside disk"))?;
-        if let Some(cow) = cow {
-            if len != 0 {
-                let first = off / COW_BLOCK_SIZE as u64;
-                let last = (end - 1) / COW_BLOCK_SIZE as u64;
-                let count = last - first + 1;
-                let room = MAX_OVERLAY_BLOCKS - cow.len();
-                if count > MAX_OVERLAY_BLOCKS as u64
-                    || (count > room as u64
-                        && (first..=last)
-                            .filter(|i| !cow.contains_key(i))
-                            .take(room + 1)
-                            .count()
-                            > room)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::StorageFull,
-                        "disk overlay is full",
-                    ));
-                }
-            }
+        match cow {
+            Some(cow) if len != 0 => cow.has_room(off / BLOCK..=(end - 1) / BLOCK),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     pub fn flush(&self) -> std::io::Result<()> {
@@ -408,17 +484,17 @@ impl BlockDevice {
         if self.read_only {
             return Err(erofs_error());
         }
-        let mut cow = self.cow.as_ref().map(|cow| cow.lock().unwrap());
-        self.check_write_range(off, len, cow.as_deref())?;
-        let _direct = cow.is_none().then(|| self.direct_writes.lock().unwrap());
+        if let Some(cow) = &self.cow {
+            let mut cow = cow.write().unwrap();
+            self.check_write_range(off, len, Some(&cow))?;
+            return cow.write_zeroes(&self.file, off, len);
+        }
+        self.check_write_range(off, len, None)?;
+        let _direct = self.direct_writes.lock().unwrap();
         let zeros = [0u8; 65536];
         while len > 0 {
             let n = len.min(zeros.len() as u64) as usize;
-            if let Some(cow) = &mut cow {
-                self.write_cow(cow, off, &zeros[..n])?;
-            } else {
-                file_write_all_at(&self.file, &zeros[..n], off)?;
-            }
+            file_write_all_at(&self.file, &zeros[..n], off)?;
             off += n as u64;
             len -= n as u64;
         }
@@ -457,6 +533,10 @@ impl BlockDevice {
 mod tests {
     use super::*;
 
+    fn open(path: &Path, read_only: bool, snapshot_cow: bool) -> Result<BlockDevice> {
+        BlockDevice::open_data_disk(path, read_only, snapshot_cow, &std::env::temp_dir())
+    }
+
     #[test]
     fn sparse_template_checks_geometry_and_preserves_existing_disk_on_error() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -477,9 +557,9 @@ mod tests {
     #[test]
     fn overlay_quota_failure_leaves_existing_blocks_intact() -> Result<()> {
         let temp = tempfile::NamedTempFile::new()?;
-        let size = (MAX_OVERLAY_BLOCKS as u64 + 1) * COW_BLOCK_SIZE as u64;
+        let size = (MAX_WRITTEN_BLOCKS + 1) * BLOCK;
         temp.as_file().set_len(size)?;
-        let disk = BlockDevice::open_data_disk(temp.path(), false, true)?;
+        let disk = open(temp.path(), false, true)?;
         disk.write_at(0, b"saved")?;
         for error in [disk.discard(0, size), disk.write_zeroes(0, size)] {
             assert_eq!(error.unwrap_err().kind(), io::ErrorKind::StorageFull);
@@ -487,7 +567,7 @@ mod tests {
         let mut data = [0; 5];
         disk.read_at(0, &mut data)?;
         assert_eq!(&data, b"saved");
-        assert_eq!(disk.cow.as_ref().unwrap().lock().unwrap().len(), 1);
+        assert_eq!(disk.cow.as_ref().unwrap().read().unwrap().count, 1);
         Ok(())
     }
 
@@ -501,35 +581,68 @@ mod tests {
     }
 
     #[test]
+    fn zeroes_over_the_disk_and_over_what_was_written_read_as_zeroes() -> Result<()> {
+        let temp = tempfile::NamedTempFile::new()?;
+        fs::write(temp.path(), vec![7; COW_BLOCK_SIZE * 8 + 100])?;
+        let disk = open(temp.path(), false, true)?;
+        let size = disk.size;
+        disk.write_at(BLOCK * 2, &[9; COW_BLOCK_SIZE])?;
+        disk.write_zeroes(BLOCK - 10, BLOCK * 3)?;
+        disk.write_zeroes(BLOCK * 7 + 5, size - BLOCK * 7 - 5)?;
+        let mut expected = vec![7; size as usize];
+        expected[COW_BLOCK_SIZE - 10..COW_BLOCK_SIZE * 4 - 10].fill(0);
+        expected[COW_BLOCK_SIZE * 7 + 5..].fill(0);
+        let mut bytes = vec![1; size as usize];
+        disk.read_at(0, &mut bytes)?;
+        assert!(bytes == expected);
+        assert_eq!(fs::read(temp.path())?, vec![7; size as usize]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_guest_may_write_more_than_a_checkpoint_takes() -> Result<()> {
+        let temp = tempfile::NamedTempFile::new()?;
+        temp.as_file().set_len(1 << 30)?;
+        let disk = open(temp.path(), false, true)?;
+        disk.write_zeroes(0, (MAX_OVERLAY_BLOCKS as u64 + 1) * BLOCK)?;
+        let error = disk.overlay().err().expect("too much for a checkpoint");
+        assert!(
+            error.to_string().contains("256 MiB over its disk"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn an_overlay_goes_back_only_over_the_disk_it_was_written_over() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("disk.ext4");
         fs::write(&path, vec![1; COW_BLOCK_SIZE * 3])?;
-        let disk = BlockDevice::open_data_disk(&path, false, true)?;
+        let disk = open(&path, false, true)?;
         disk.write_at(COW_BLOCK_SIZE as u64, b"state")?;
         let overlay = archived(&disk.overlay()?)?;
 
-        let again = BlockDevice::open_data_disk(&path, false, true)?;
+        let again = open(&path, false, true)?;
         again.put_back(&overlay)?;
         let mut bytes = [0; 5];
         again.read_at(COW_BLOCK_SIZE as u64, &mut bytes)?;
         assert_eq!(&bytes, b"state");
 
-        let direct = BlockDevice::open_data_disk(&path, false, false)?;
+        let direct = open(&path, false, false)?;
         assert!(direct.overlay().is_err());
         assert!(direct.put_back(&overlay).is_err());
-        let read_only = BlockDevice::open_data_disk(&path, true, false)?;
+        let read_only = open(&path, true, false)?;
         assert!(read_only.put_back(&overlay).is_err());
         read_only.put_back(&archived(&read_only.overlay()?)?)?;
 
         direct.write_at(0, b"another")?;
-        let changed = BlockDevice::open_data_disk(&path, false, true)?;
+        let changed = open(&path, false, true)?;
         assert!(changed.put_back(&overlay).is_err());
         File::options()
             .write(true)
             .open(&path)?
             .set_len(COW_BLOCK_SIZE as u64)?;
-        let shorter = BlockDevice::open_data_disk(&path, false, true)?;
+        let shorter = open(&path, false, true)?;
         assert!(shorter.put_back(&overlay).is_err());
         Ok(())
     }
@@ -571,7 +684,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("base.ext4");
             fs::write(&path, &base).unwrap();
-            let parent = BlockDevice::open_data_disk(&path, false, true).unwrap();
+            let parent = open(&path, false, true).unwrap();
             let mut model = base.clone();
 
             let edits = tc.draw(gs::integers::<usize>().min_value(1).max_value(12));
@@ -602,7 +715,7 @@ mod tests {
             parent.write_at(offset as u64, &[parent_byte]).unwrap();
             let overlay = archived(&overlay).unwrap();
             let resume = || {
-                let disk = BlockDevice::open_data_disk(&path, false, true).unwrap();
+                let disk = open(&path, false, true).unwrap();
                 disk.put_back(&overlay).unwrap();
                 disk
             };
