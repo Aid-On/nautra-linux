@@ -88,7 +88,7 @@ jobs:
           python3 scripts/third-party.py ${{ matrix.triple }} > "dist/$name/THIRD-PARTY.txt"
           cp target/nautra-linux README.md LICENSE-MIT LICENSE-APACHE NOTICE "dist/$name/"
           COPYFILE_DISABLE=1 tar -czf "dist/$name.tar.gz" -C dist "$name"
-          (cd dist && shasum -a 256 "$name.tar.gz" "$name/nautra-linux" | tee "$name.tar.gz.sha256")
+          (cd dist && shasum -a 256 "$name.tar.gz" | tee "$name.tar.gz.sha256" && shasum -a 256 "$name/nautra-linux")
           wc -c "dist/$name/nautra-linux" "dist/$name/THIRD-PARTY.txt" "dist/$name.tar.gz"
       - uses: actions/upload-artifact@v4
         with:
