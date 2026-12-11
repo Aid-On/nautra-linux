@@ -239,7 +239,11 @@ enum Commands {
 }
 
 pub(super) fn run() -> i32 {
-    let ended = match Cli::parse().command {
+    let mut said: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if said.get(1).is_some_and(|word| word == "__linux") {
+        said.remove(0);
+    }
+    let ended = match Cli::parse_from(said).command {
         Commands::Fetch { machine } => fetch(&machine),
         Commands::Exec {
             machine,
