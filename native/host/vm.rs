@@ -8,7 +8,7 @@ use crate::host::cache::{
 use crate::host::disk::{create_disk_from_kwsparse, BlockDevice, DiskOverlay, DiskOverlayIndex};
 use crate::host::jit::{JitStats, SharedJitState, TaskJitState};
 use crate::host::kwtty::{
-    exec_subprocess, run_interactive_pty, run_stdio_pipes, ExecOptions, ExecResult,
+    exec_subprocess, join_stdio, run_interactive_pty, run_stdio_pipes, ExecOptions, ExecResult,
 };
 use crate::host::sandbox::{
     apply_landlock, fill_random, init_rss_handle, peak_rss_mib, SandboxPathGrant, SandboxStatus,
@@ -2625,31 +2625,34 @@ impl Vm {
             .context("boot instance failed to initialize")
             .inspect_err(|_| state.stop_workers(1))?;
 
-        // Wait for guest kwtty readiness by running `true`.
+        // Wait for guest kwtty readiness by running `true`. One that goes on from a checkpoint was
+        // ready then, and whatever is asked of it first waits for it.
         // On SMP, Linux may continue booting after a CPU bring-up failure.
         // Verify the actual online set in the same kwtty readiness round trip.
-        let mut ready_probe = if cfg.cpus > 1 {
-            ExecOptions::new("cat", ["/sys/devices/system/cpu/online"])
-        } else {
-            ExecOptions::new("true", Vec::<String>::new())
-        };
-        ready_probe.timeout_ms = Some(
-            cfg.vm_timeout
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(30_000),
-        );
-        let probe = exec_subprocess(&vsock, &ready_probe)
-            .context("guest failed to reach kwtty readiness")
-            .inspect_err(|_| state.stop_workers(1))?;
-        if cfg.cpus > 1 {
-            let online = probe.stdout_lossy();
-            if probe.exit_code != Some(0) || online.trim() != format!("0-{}", cfg.cpus - 1) {
-                state.stop_workers(1);
-                bail!(
-                    "requested {} vCPUs, Linux reports online CPUs {:?}. Check guest RAM and SMP kernel support",
-                    cfg.cpus,
-                    online.trim()
-                );
+        if !(is_ram_restore && cfg.cpus == 1) {
+            let mut ready_probe = if cfg.cpus > 1 {
+                ExecOptions::new("cat", ["/sys/devices/system/cpu/online"])
+            } else {
+                ExecOptions::new("true", Vec::<String>::new())
+            };
+            ready_probe.timeout_ms = Some(
+                cfg.vm_timeout
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(30_000),
+            );
+            let probe = exec_subprocess(&vsock, &ready_probe)
+                .context("guest failed to reach kwtty readiness")
+                .inspect_err(|_| state.stop_workers(1))?;
+            if cfg.cpus > 1 {
+                let online = probe.stdout_lossy();
+                if probe.exit_code != Some(0) || online.trim() != format!("0-{}", cfg.cpus - 1) {
+                    state.stop_workers(1);
+                    bail!(
+                        "requested {} vCPUs, Linux reports online CPUs {:?}. Check guest RAM and SMP kernel support",
+                        cfg.cpus,
+                        online.trim()
+                    );
+                }
             }
         }
         let ready_ms = t_boot.elapsed().as_millis() as u64;
@@ -2795,6 +2798,12 @@ impl Vm {
     /// stdin/stdout/stderr (ideal for sandboxing stdio JSON-RPC MCP servers via `wrap-mcp`).
     pub fn run_stdio_pipes(&self, opts: &ExecOptions) -> Result<i32> {
         run_stdio_pipes(&self.vsock, opts)
+    }
+
+    /// Joins this process's standard input and output to a program of the guest that waits on
+    /// a vsock port, until that program closes its side.
+    pub fn join_stdio(&self, port: u32) -> Result<()> {
+        join_stdio(&self.vsock, port)
     }
 
     pub fn jit_stats(&self) -> JitStats {

@@ -46,6 +46,17 @@ and what it wrote over the disk. The second goes on from there and does not
 boot. Any number of runs may go on from one file, and none of them changes it
 or the disk.
 
+A program that was left waiting on a vsock port can be gone on with itself:
+
+```
+nautra-linux checkpoint --stdin -o ready -- sh -c 'cat > /run/server; chmod +x /run/server; /run/server &' < server
+nautra-linux join --from ready --port 900
+```
+
+`--stdin` gives the program this process's standard input, here the server
+itself, since a checkpoint has no directory of the host. `join` joins the
+stream to its own standard input and output, and starts nothing in the guest.
+
 - Everything the guest had in memory is in the file, so put no secret in a
   guest you take a checkpoint of. Only the file's owner may read it.
 - The disk must be the same one, not written to since. Its size and first

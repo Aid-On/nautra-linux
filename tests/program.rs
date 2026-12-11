@@ -306,6 +306,42 @@ done
     );
 }
 
+/// The program is given to the guest before the checkpoint and waits on a port in it. Each that
+/// goes on has it to itself.
+#[test]
+fn a_program_that_waits_in_a_checkpoint_is_joined() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("waiting");
+    let with_input = |arguments: &[&str], input: &[u8]| {
+        let mut started = program()
+            .args(arguments)
+            .arg(&file)
+            .args(match arguments[0] {
+                "join" => &["--port", "900"][..],
+                _ => &["--", "sh", "-c", WAITS][..],
+            })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        started.stdin.take().unwrap().write_all(input).unwrap();
+        started.wait_with_output().unwrap()
+    };
+    const WAITS: &str = "cat > /tmp/given; mkfifo /tmp/back; \
+        (kwbox vsock listen 900 < /tmp/back | (cat /tmp/given; tr a-z A-Z) > /tmp/back) \
+        > /dev/null 2>&1 < /dev/null & sleep 0.2";
+    let made = with_input(&["checkpoint", "--offline", "--stdin", "-o"], b"given\n");
+    let said = String::from_utf8_lossy(&made.stderr);
+    assert!(made.status.success(), "{said}");
+    for (input, answer) in [("one\n", "given\nONE\n"), ("two\n", "given\nTWO\n")] {
+        let joined = with_input(&["join", "--offline", "--from"], input.as_bytes());
+        let said = String::from_utf8_lossy(&joined.stderr);
+        assert!(joined.status.success(), "{said}");
+        assert_eq!(String::from_utf8_lossy(&joined.stdout), answer);
+    }
+}
+
 #[test]
 fn cli_goes_on_from_a_checkpoint() {
     let dir = TempDir::new().expect("tempdir");
