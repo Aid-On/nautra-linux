@@ -1,8 +1,10 @@
 # nautra-linux
 
 Boots Linux, compiled to WebAssembly, for [Nautra](https://github.com/Aid-On/nautra).
-It is what `nautra run --linux` starts: a process of its own, with no
-hypervisor, no root and no daemon.
+It is an Almide package that Nautra depends on, and is built into nautra's
+own binary: `nautra run --linux` starts it as `nautra __linux`, a process of
+its own, with no hypervisor, no root and no daemon. `src/main.almd` builds it
+as a program by itself as well, for its tests.
 
 It is not for use on its own. What decides where a guest may go, and what
 keeps a secret out of it, is in Nautra.
@@ -16,7 +18,7 @@ tool for running such guests and is developed on its own: for anything but
 Nautra, use that.
 
 It is becoming a program in [Almide](https://github.com/almide/almide), a
-part at a time. Done are the command's entry (`src/main.almd`) and shared
+part at a time. Done are the command's entry (`src/mod.almd`) and shared
 directories (`src/share.almd`). Next is the pipe to the guest, and last the
 kernel's host. The disk stays with the kernel's host: a read takes 12 µs with
 everything the guest does for it, asking Almide from another thread would add

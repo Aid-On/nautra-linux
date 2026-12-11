@@ -441,3 +441,28 @@ fn cli_goes_on_from_a_checkpoint() {
     ]);
     assert_eq!(other.status.code(), Some(1));
 }
+
+#[test]
+fn a_line_after_a_leading_linux_word_is_read_the_same() {
+    let ended = program()
+        .args([
+            "__linux",
+            "exec",
+            "--offline",
+            "--",
+            "sh",
+            "-c",
+            "echo here",
+        ])
+        .output()
+        .expect("run nautra-linux");
+    assert_eq!(
+        (
+            ended.status.code(),
+            String::from_utf8_lossy(&ended.stdout).into_owned()
+        ),
+        (Some(0), "here\n".to_owned()),
+        "{}",
+        String::from_utf8_lossy(&ended.stderr)
+    );
+}
