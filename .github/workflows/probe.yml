@@ -9,7 +9,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        how: [trace, short]
+        how: [trace, fixed, fixed-large]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env: { GH_TOKEN: "${{ github.token }}" }
@@ -18,22 +18,21 @@ jobs:
       - uses: actions/setup-go@v5
         with: { go-version: stable, cache: false }
       - run: |
-          run=48733455645; [ ${{ matrix.how }} = before ] && run=48727288956
+          set +e
+          run=48744648404; [ ${{ matrix.how }} = trace ] && run=48733455645
           gh run download $run -n nautra-linux-${{ matrix.os }} -D bin; chmod +x bin/nautra-linux
-          git clone -q https://github.com/Aid-On/nautra; mkdir helper
-          (cd nautra/guest/linux && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags='-s -w' -o ../../../helper/nautra-guest .)
-          mkdir blobs; python3 scripts/probe-blobs.py library/python 3.13 blobs > list.txt; cat list.txt
-          bin/nautra-linux fetch --distro none
-          L=$(awk '{print "/nautra/layers/"$1}' list.txt)
-          X=; [ ${{ matrix.how }} = nojit ] && X=--no-jit
-          sysctl vm.max_map_count; ulimit -a | grep -i -E 'proc|open'
-          if [ ${{ matrix.how }} = short ]; then
-            for i in 1 2 3 4 5 6 7 8 9 10; do
-              bin/nautra-linux exec --distro none -- sh -c 'head -c 300000 /dev/urandom > /tmp/a; for i in 1 2 3; do gzip -c /tmp/a | gunzip | sha256sum; od -An -tx1 /tmp/a | sort | md5sum; awk "BEGIN { for (i = 0; i < 100000; i++) s += i % 7; print s }"; done > /dev/null; bzip2 -c /tmp/a | wc -c > /dev/null; exit 5'; echo "RUN short $i exit $?"
-            done
+          bin/nautra-linux fetch
+          S='head -c 300000 /dev/urandom > /tmp/a; for i in 1 2 3; do gzip -c /tmp/a | gunzip | sha256sum; od -An -tx1 /tmp/a | sort | md5sum; awk "BEGIN { for (i = 0; i < 100000; i++) s += i % 7; print s }"; done > /dev/null; bzip2 -c /tmp/a | wc -c > /dev/null; exit 5'
+          if [ ${{ matrix.how }} = trace ]; then
+            sudo apt-get update >/dev/null 2>&1; sudo apt-get install -y gdb >/dev/null 2>&1
+            for i in 1 2 3; do echo "RUN $i"; gdb -q -batch -ex "set debuginfod enabled off" -ex "handle SIGSEGV SIGILL SIGFPE SIGBUS SIGTRAP nostop noprint pass" -ex run -ex bt --args bin/nautra-linux exec --offline -- sh -c "$S" 2>&1 | grep -E '^#|SIG|exited'; done
+          elif [ ${{ matrix.how }} = fixed ]; then
+            for i in $(seq 1 60); do bin/nautra-linux exec --offline -- sh -c "$S"; echo "RUN $i exit $?"; done
           else
-            sudo apt-get install -y gdb >/dev/null 2>&1
-            for i in 1 2 3 4; do rm -f d.ext4
-              gdb -q -batch -ex "handle SIGSEGV SIGILL SIGFPE SIGBUS SIGTRAP nostop noprint pass" -ex run -ex "echo RUN trace\\n" -ex bt --args bin/nautra-linux exec --distro none --mem 512 --disk d.ext4 -m $PWD/blobs:/nautra/layers:ro -m $PWD/helper:/nautra/bin:ro -- /nautra/bin/nautra-guest unpack $L 2>&1 | grep -v "Thread" | tail -30
-            done
+            git clone -q https://github.com/Aid-On/nautra; mkdir helper blobs
+            (cd nautra/guest/linux && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags='-s -w' -o ../../../helper/nautra-guest .)
+            python3 scripts/probe-blobs.py library/python 3.13 blobs > list.txt
+            L=$(awk '{print "/nautra/layers/"$1}' list.txt)
+            for i in 1 2 3 4 5 6 7 8; do rm -f d.ext4; s=$(date +%s); bin/nautra-linux exec --distro none --mem 512 --disk d.ext4 -m $PWD/blobs:/nautra/layers:ro -m $PWD/helper:/nautra/bin:ro -- /nautra/bin/nautra-guest unpack $L; echo "RUN $i exit $? in $(( $(date +%s)-s )) s"; done
           fi
+          exit 0
