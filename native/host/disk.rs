@@ -307,6 +307,11 @@ impl DiskOverlayIndex {
         Ok(())
     }
 
+    /// How much of a checkpoint's file the blocks take.
+    pub(crate) fn stored_bytes(&self) -> u64 {
+        (self.blocks.len() * COW_BLOCK_SIZE) as u64
+    }
+
     pub(crate) fn read_blocks(self, from: &mut impl Read) -> Result<DiskOverlay> {
         let mut blocks = DirtyBlocks::new();
         for number in self.blocks {

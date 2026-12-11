@@ -182,9 +182,10 @@ fn block_result(result: std::io::Result<()>) -> i32 {
     }
 }
 
-const RAM_SNAPSHOT_MAGIC: &[u8; 6] = b"UKRM1\0";
-// A single-CPU reader would silently discard the secondary CPUs' state.
-const SMP_RAM_SNAPSHOT_MAGIC: &[u8; 6] = b"UKRM2\0";
+const RAM_SNAPSHOT_MAGIC: &[u8; 6] = b"NLCK1\0";
+/// The memory in a checkpoint's file is in pieces of this size, each at a multiple of it, so that
+/// a host with pages of any size can map them where they belong.
+const PIECE: usize = 64 << 10;
 // Fits alternating used/free 4 KiB pages at the maximum supported VM size.
 const MAX_RAM_HEADER_BYTES: usize = 8 << 20;
 
@@ -219,8 +220,8 @@ impl PortableRamHeader {
                 .ok_or_else(|| format_err!("RAM snapshot page run out of bounds"))?;
             if range.start < previous_end
                 || range.is_empty()
-                || !range.start.is_multiple_of(PAGE_BYTES)
-                || !len.is_multiple_of(PAGE_BYTES)
+                || !range.start.is_multiple_of(PIECE)
+                || !len.is_multiple_of(PIECE)
             {
                 bail!("invalid or overlapping RAM snapshot page runs");
             }
@@ -234,33 +235,118 @@ impl PortableRamHeader {
 /// ABI and restored directly via `kw_resume` (skipping Linux kernel boot and `/init`).
 ///
 /// Preserves guest `tmpfs`, `/tmp/*`, installed packages in RAM, running processes, and monotonic
-/// clock. Non-free 4 KiB pages are stored in compact contiguous runs (~3–5 MiB compressed).
+/// clock. The 4 KiB pages that the guest has free are not in it.
 #[derive(Clone)]
 pub struct RamSnapshot {
     base_config: VmConfig,
     pub memory_bytes: usize,
     pub monotonic_ns: u64,
     pub vsock_init: Option<(u32, u32)>,
-    pub pages: Vec<(u64, Vec<u8>)>,
+    memory: Remembered,
     /// What the guest wrote over its data disk, as it was at the same moment as the memory.
     disk: Option<DiskOverlay>,
+}
+
+/// What a guest had in memory, in runs of pages. All else was free, and is zeros again.
+#[derive(Clone)]
+enum Remembered {
+    Held(Vec<(u64, Vec<u8>)>),
+    /// In a file, from `at` on, one run after another. It is never written to: a checkpoint is
+    /// replaced by another file.
+    Kept {
+        file: Arc<std::fs::File>,
+        at: u64,
+        runs: Vec<(u64, usize)>,
+    },
+}
+
+impl Remembered {
+    /// Puts it where it was in a memory that no guest runs in yet. What is in a file is not read:
+    /// the guest reads each page from it when it first touches it, and changes a copy.
+    fn put_back(&self, memory: &SharedMemory) -> Result<()> {
+        let place = |offset: u64, length: usize| {
+            let range = guest_range(memory.data_size(), offset, length as u64, usize::MAX)
+                .ok_or_else(|| format_err!("the checkpoint's memory is larger than the guest's"))?;
+            Ok::<_, wasmtime::Error>(memory.data()[range].as_ptr().cast::<u8>().cast_mut())
+        };
+        match self {
+            Self::Held(runs) => {
+                for (offset, data) in runs {
+                    let to = place(*offset, data.len())?;
+                    // SAFETY: `place` found room for it there, and nothing else uses it yet.
+                    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len()) };
+                }
+            }
+            Self::Kept { file, at, runs } => {
+                use std::os::fd::AsRawFd;
+                let mut at = *at;
+                for &(offset, length) in runs {
+                    let to = place(offset, length)?;
+                    // SAFETY: the range is inside the memory, which is mapped to be read and
+                    // written and stays so; nothing has used it yet, and the file is long enough.
+                    let mapped = unsafe {
+                        libc::mmap(
+                            to.cast(),
+                            length,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                            libc::MAP_PRIVATE | libc::MAP_FIXED,
+                            file.as_raw_fd(),
+                            at as libc::off_t,
+                        )
+                    };
+                    if mapped == libc::MAP_FAILED {
+                        let error = std::io::Error::last_os_error();
+                        bail!("cannot map the checkpoint's memory: {error}");
+                    }
+                    at += length as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The same in whole pieces: where each run begins, and how long it is.
+    fn pieces(runs: &[(u64, Vec<u8>)]) -> Vec<(u64, usize)> {
+        let piece = PIECE as u64;
+        let mut whole: Vec<(u64, usize)> = Vec::new();
+        for (offset, data) in runs {
+            let start = offset / piece * piece;
+            let end = (offset + data.len() as u64).next_multiple_of(piece);
+            match whole.last_mut() {
+                Some((from, length)) if start <= *from + *length as u64 => {
+                    *length = (end - *from) as usize;
+                }
+                _ => whole.push((start, (end - start) as usize)),
+            }
+        }
+        whole
+    }
 }
 
 impl std::fmt::Debug for RamSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RamSnapshot")
             .field("memory_bytes", &self.memory_bytes)
-            .field("saved_bytes", &self.saved_bytes())
-            .field("page_runs", &self.pages.len())
             .field("monotonic_ns", &self.monotonic_ns)
             .finish()
     }
 }
 
+/// The length of what is before the header in a checkpoint's file.
+const MEMORY_AFTER: usize = RAM_SNAPSHOT_MAGIC.len() + 4;
+
+/// Where the memory begins in a checkpoint's file.
+fn memory_at(header_bytes: usize) -> usize {
+    (MEMORY_AFTER + header_bytes).next_multiple_of(PIECE)
+}
+
 impl RamSnapshot {
-    /// Total uncompressed bytes stored across non-free 4 KiB page runs.
+    /// How much of the guest's memory it holds.
     pub fn saved_bytes(&self) -> usize {
-        self.pages.iter().map(|(_, b)| b.len()).sum()
+        match &self.memory {
+            Remembered::Held(runs) => runs.iter().map(|(_, data)| data.len()).sum(),
+            Remembered::Kept { runs, .. } => runs.iter().map(|&(_, length)| length).sum(),
+        }
     }
 
     /// Restore a live Linux VM from this RAM checkpoint via `kw_resume` (skips kernel boot).
@@ -268,12 +354,13 @@ impl RamSnapshot {
         Vm::restore_ram_snapshot(self)
     }
 
-    /// Save this live-RAM checkpoint to a gzip-compressed `.ukram` file on disk.
+    /// Writes the checkpoint to a file that only its owner may read: it is all the guest had in
+    /// memory.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
-        use flate2::write::GzEncoder;
-        use flate2::Compression;
-
         let path = path.as_ref();
+        let Remembered::Held(pages) = &self.memory else {
+            bail!("this checkpoint is in a file already");
+        };
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -288,39 +375,49 @@ impl RamSnapshot {
             vsock_init: self.vsock_init,
             distro: self.base_config.distro.clone(),
             disk: self.disk.as_ref().map(DiskOverlay::index),
-            run_meta: self.pages.iter().map(|(off, b)| (*off, b.len())).collect(),
+            run_meta: Remembered::pieces(pages),
         };
         header.validate_pages()?;
         let header_bytes = serde_json::to_vec(&header)?;
         if header_bytes.len() > MAX_RAM_HEADER_BYTES {
             bail!("RAM snapshot header exceeds format limit");
         }
-        // Only its owner may read it: it is all the guest had in memory.
-        let f = tempfile::NamedTempFile::new_in(parent)
+        let file = tempfile::NamedTempFile::new_in(parent)
             .with_context(|| format!("create RAM snapshot file {}", path.display()))?;
-        let mut gz = GzEncoder::new(std::io::BufWriter::new(f), Compression::fast());
-        gz.write_all(if self.base_config.cpus > 1 {
-            SMP_RAM_SNAPSHOT_MAGIC
-        } else {
-            RAM_SNAPSHOT_MAGIC
-        })?;
-        gz.write_all(&(header_bytes.len() as u32).to_le_bytes())?;
-        gz.write_all(&header_bytes)?;
-        for (_, data) in &self.pages {
-            gz.write_all(data)?;
+        let mut out = std::io::BufWriter::new(file);
+        out.write_all(RAM_SNAPSHOT_MAGIC)?;
+        out.write_all(&(header_bytes.len() as u32).to_le_bytes())?;
+        out.write_all(&header_bytes)?;
+        out.write_all(&vec![
+            0;
+            memory_at(header_bytes.len())
+                - MEMORY_AFTER
+                - header_bytes.len()
+        ])?;
+        let mut left = pages.as_slice();
+        for &(start, length) in &header.run_meta {
+            let inside = left.partition_point(|(offset, _)| *offset < start + length as u64);
+            let (here, after) = left.split_at(inside);
+            left = after;
+            let mut at = start;
+            for (offset, data) in here {
+                out.write_all(&vec![0; (offset - at) as usize])?;
+                out.write_all(data)?;
+                at = offset + data.len() as u64;
+            }
+            out.write_all(&vec![0; (start + length as u64 - at) as usize])?;
         }
         if let (Some(disk), Some(index)) = (&self.disk, &header.disk) {
-            disk.write_blocks(index, &mut gz)?;
+            disk.write_blocks(index, &mut out)?;
         }
-        gz.finish()?
-            .into_inner()
+        out.into_inner()
             .map_err(|error| error.into_error())?
             .persist(path)
             .with_context(|| format!("write RAM snapshot file {}", path.display()))?;
         Ok(())
     }
 
-    /// Load a portable `.ukram` live-RAM checkpoint previously written by [`RamSnapshot::save`].
+    /// Load a live-RAM checkpoint previously written by [`RamSnapshot::save`].
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
         Self::load_with_config(
             path,
@@ -335,38 +432,26 @@ impl RamSnapshot {
 
     /// Restore host capabilities exclusively from the caller's configuration.
     pub fn load_with_config(path: impl AsRef<std::path::Path>, local: &VmConfig) -> Result<Self> {
-        use flate2::bufread::GzDecoder;
-        use std::io::Read;
+        use std::io::{Read, Seek, SeekFrom};
 
         let path = path.as_ref();
-        let f = std::fs::File::open(path)
+        let mut file = std::fs::File::open(path)
             .with_context(|| format!("open RAM snapshot file {}", path.display()))?;
-        // Also bound the optional filename and comment in the outer gzip header.
-        let mut gz = GzDecoder::new(std::io::BufReader::new(f).take(1 << 20));
-        if gz.header().is_none() {
-            bail!("invalid or oversized gzip RAM snapshot header");
-        }
-        gz.get_mut().set_limit(u64::MAX);
-        let mut magic = [0u8; 6];
-        gz.read_exact(&mut magic)?;
-        if &magic != RAM_SNAPSHOT_MAGIC && &magic != SMP_RAM_SNAPSHOT_MAGIC {
-            bail!(
-                "invalid RAM snapshot file {} (bad magic header)",
-                path.display()
-            );
+        let mut magic = [0u8; RAM_SNAPSHOT_MAGIC.len()];
+        file.read_exact(&mut magic)?;
+        if &magic != RAM_SNAPSHOT_MAGIC {
+            bail!("{} is not a checkpoint", path.display());
         }
         let mut len_buf = [0u8; 4];
-        gz.read_exact(&mut len_buf)?;
+        file.read_exact(&mut len_buf)?;
         let header_len = u32::from_le_bytes(len_buf) as usize;
         if header_len > MAX_RAM_HEADER_BYTES {
             bail!("RAM snapshot header exceeds format limit");
         }
         let mut header_bytes = vec![0u8; header_len];
-        gz.read_exact(&mut header_bytes)?;
+        file.read_exact(&mut header_bytes)?;
         let header: PortableRamHeader = serde_json::from_slice(&header_bytes)?;
-        if !(1..=MAX_VCPUS).contains(&header.cpus)
-            || (header.cpus > 1) != (&magic == SMP_RAM_SNAPSHOT_MAGIC)
-        {
+        if !(1..=MAX_VCPUS).contains(&header.cpus) {
             bail!("invalid CPU count {} for RAM snapshot format", header.cpus);
         }
 
@@ -388,21 +473,23 @@ impl RamSnapshot {
         if header.cpus > local.cpus || header.memory_bytes >> 20 > local.memory_mib as usize {
             bail!("RAM checkpoint exceeds the configured CPU or memory limit");
         }
-        let mut pages = Vec::with_capacity(header.run_meta.len());
-        for (off, len) in header.run_meta {
-            let mut buf = Vec::new();
-            if gz.by_ref().take(len as u64).read_to_end(&mut buf)? != len {
-                bail!("truncated RAM snapshot page run");
-            }
-            pages.push((off, buf));
+        let at = memory_at(header_len) as u64;
+        let memory: u64 = header.run_meta.iter().map(|&(_, len)| len as u64).sum();
+        let disk_blocks = header.disk.as_ref().map_or(0, |disk| disk.stored_bytes());
+        // A page of the memory that is not in the file would end the process when it is touched.
+        if file.metadata()?.len() != at + memory + disk_blocks {
+            bail!("{} is not a whole checkpoint", path.display());
         }
+        file.seek(SeekFrom::Start(at + memory))?;
         let disk = header
             .disk
-            .map(|index| index.read_blocks(&mut gz))
+            .map(|index| index.read_blocks(&mut std::io::BufReader::new(&file)))
             .transpose()?;
-        if gz.read(&mut [0u8; 1])? != 0 || gz.into_inner().read(&mut [0u8; 1])? != 0 {
-            bail!("unexpected data after RAM snapshot page runs");
-        }
+        let memory = Remembered::Kept {
+            file: Arc::new(file),
+            at,
+            runs: header.run_meta,
+        };
 
         let base_config = VmConfig {
             cpus: header.cpus,
@@ -415,7 +502,7 @@ impl RamSnapshot {
             memory_bytes: header.memory_bytes,
             monotonic_ns: header.monotonic_ns,
             vsock_init: header.vsock_init,
-            pages,
+            memory,
             disk,
         })
     }
@@ -2401,11 +2488,8 @@ impl Vm {
             exit_code: AtomicI32::new(0),
         });
 
-        // Restore non-free 4 KiB page runs into SharedMemory before starting kw_resume
         if let Some(snap) = ram_restore {
-            for (off, data) in &snap.pages {
-                state.mem_write(*off as usize, data);
-            }
+            snap.memory.put_back(&state.memory)?;
         }
 
         let vsock = VsockHost::new(state.irq_callback(IRQ_VSOCK_BIT));
@@ -2602,7 +2686,7 @@ impl Vm {
     /// ABI (`IRQ_SNAPSHOT_BIT | IRQ_DROP_CACHES_BIT`).
     ///
     /// Preserves guest `tmpfs`, `/tmp/*`, installed packages in RAM, running processes, and
-    /// monotonic clock. Only non-free 4 KiB pages are copied (~3–5 MiB compressed).
+    /// monotonic clock. Only non-free 4 KiB pages are copied.
     pub fn ram_snapshot(&self) -> Result<RamSnapshot> {
         if self.state.exited.load(Ordering::SeqCst) {
             bail!("cannot take RAM snapshot: VM has already exited");
@@ -2640,7 +2724,7 @@ impl Vm {
                         memory_bytes: captured.memory_bytes,
                         monotonic_ns: captured.monotonic_ns,
                         vsock_init: self.vsock.driver_params(),
-                        pages: captured.pages,
+                        memory: Remembered::Held(captured.pages),
                         disk: captured.disk,
                     });
                 }
@@ -2768,17 +2852,14 @@ mod tests {
             "kernel_version": DEFAULT_UNKERNEL_VERSION, "memory_bytes": 48 << 20,
             "monotonic_ns": 10, "run_meta": []
         }))?;
-        header.run_meta = vec![
-            (0, PAGE_BYTES),
-            ((48 << 20) - PAGE_BYTES as u64, PAGE_BYTES),
-        ];
+        header.run_meta = vec![(0, PIECE), ((48 << 20) - PIECE as u64, PIECE)];
         header.validate_pages()?;
         for runs in [
             vec![(0, 0)],
-            vec![(1, PAGE_BYTES)],
-            vec![(0, PAGE_BYTES + 1)],
-            vec![(48 << 20, PAGE_BYTES)],
-            vec![(0, PAGE_BYTES), (0, PAGE_BYTES)],
+            vec![(PAGE_BYTES as u64, PIECE)],
+            vec![(0, PAGE_BYTES)],
+            vec![(48 << 20, PIECE)],
+            vec![(0, PIECE), (0, PIECE)],
         ] {
             header.run_meta = runs;
             assert!(header.validate_pages().is_err());
@@ -2792,25 +2873,51 @@ mod tests {
     }
 
     #[test]
-    fn ram_archive_requires_one_complete_gzip_member() -> Result<()> {
+    fn a_checkpoint_is_put_back_from_its_file_and_never_written_to() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let path = temp.path().join("small.ukram");
+        let path = temp.path().join("small");
+        let page = PAGE_BYTES as u64;
+        let pages = vec![
+            (page, vec![7; PAGE_BYTES]),
+            (3 * page, vec![8; 2 * PAGE_BYTES]),
+            (PIECE as u64 - page, vec![9; 2 * PAGE_BYTES]),
+            ((48 << 20) - page, vec![10; PAGE_BYTES]),
+        ];
         let snap = RamSnapshot {
             base_config: VmConfig::default(),
             memory_bytes: 48 << 20,
             monotonic_ns: 0,
             vsock_init: None,
-            pages: vec![(0, vec![7; PAGE_BYTES])],
+            memory: Remembered::Held(pages.clone()),
             disk: None,
         };
+        let mut expected = vec![0; 48 << 20];
+        for (offset, data) in &pages {
+            expected[*offset as usize..][..data.len()].copy_from_slice(data);
+        }
         snap.save(&path)?;
-        assert_eq!(RamSnapshot::load(&path)?.pages, snap.pages);
-        let mut bytes = std::fs::read(&path)?;
-        let end = bytes.len();
-        bytes.extend_from_slice(b"trailing");
-        std::fs::write(&path, &bytes)?;
+        let written = std::fs::read(&path)?;
+        assert!(written.len() < 5 * PIECE);
+
+        let contents = |memory: &SharedMemory| -> Vec<u8> {
+            // SAFETY: no guest runs in this memory.
+            memory.data().iter().map(|b| unsafe { *b.get() }).collect()
+        };
+        let engine = shared_engine()?;
+        for snap in [&snap, &RamSnapshot::load(&path)?] {
+            let memory = SharedMemory::new(&engine, MemoryType::shared(768, 768))?;
+            snap.memory.put_back(&memory)?;
+            assert!(contents(&memory) == expected);
+            // SAFETY: as above.
+            memory.data().iter().for_each(|b| unsafe { *b.get() = 1 });
+        }
+        assert!(std::fs::read(&path)? == written);
+        let smaller = SharedMemory::new(&engine, MemoryType::shared(2, 2))?;
+        assert!(RamSnapshot::load(&path)?.memory.put_back(&smaller).is_err());
+
+        std::fs::write(&path, [written.as_slice(), b"more"].concat())?;
         assert!(RamSnapshot::load(&path).is_err());
-        std::fs::write(&path, &bytes[..end - 1])?;
+        std::fs::write(&path, &written[..written.len() - 1])?;
         assert!(RamSnapshot::load(&path).is_err());
         Ok(())
     }
@@ -2877,7 +2984,7 @@ mod tests {
             memory_bytes: 512 << 20,
             monotonic_ns: 0,
             vsock_init: None,
-            pages: vec![(0, vec![1; PAGE_BYTES])],
+            memory: Remembered::Held(vec![(0, vec![1; PAGE_BYTES])]),
             disk: None,
         };
         snap.save(&path)?;
