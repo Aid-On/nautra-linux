@@ -41,6 +41,7 @@ pub struct ExecOptions {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub stdin: Option<Vec<u8>>,
+    /// How long the command may take. Without it, as long as it wants.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
@@ -331,18 +332,27 @@ pub fn connect_guest_tcp(
     }
 }
 
+/// How long the guest has to start a command that has no time limit of its own.
+const MOST_TO_START: Duration = Duration::from_secs(30);
+
 /// Run a command inside the guest Linux VM over `kwtty` pipes (`stdout` + `stderr` separated).
 pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<ExecResult> {
     if opts.program.is_empty() {
         bail!("kwtty: exec requires a non-empty program name");
     }
-    let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(30_000));
     let max_buf = opts.max_buffer_bytes.unwrap_or(64 << 20);
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .ok_or_else(|| format_err!("kwtty: timeout_ms is out of range"))?;
+    let begun = Instant::now();
+    let deadline = match opts.timeout_ms {
+        Some(most) => Some(
+            begun
+                .checked_add(Duration::from_millis(most))
+                .ok_or_else(|| format_err!("kwtty: timeout_ms is out of range"))?,
+        ),
+        None => None,
+    };
+    let starts_by = deadline.unwrap_or(begun + MOST_TO_START);
 
-    let stream = connect_kwtty_retry(vsock, deadline)?;
+    let stream = connect_kwtty_retry(vsock, starts_by)?;
     let open_payload = encode_open_payload(
         0,
         0,
@@ -356,10 +366,10 @@ pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<Exe
     )?;
     let open_frame = encode_frame(FRAME_OPEN, 0, &open_payload)?;
     stream
-        .write_all_deadline(&open_frame, Some(deadline))
+        .write_all_deadline(&open_frame, Some(starts_by))
         .map_err(|e| format_err!("kwtty write OPEN failed: {e}"))?;
 
-    let pid = match read_opened(&stream, Some(deadline)) {
+    let pid = match read_opened(&stream, Some(starts_by)) {
         Ok(pid) => pid,
         Err(e) => {
             stream.reset();
@@ -376,17 +386,14 @@ pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<Exe
             if let Some(bytes) = stdin_data {
                 for chunk in bytes.chunks(TTY_MAX_WRITE) {
                     if let Ok(frame) = encode_frame(FRAME_DATA, 0, chunk) {
-                        if tx_stream
-                            .write_all_deadline(&frame, Some(deadline))
-                            .is_err()
-                        {
+                        if tx_stream.write_all_deadline(&frame, deadline).is_err() {
                             return;
                         }
                     }
                 }
             }
             if let Ok(eof) = encode_frame(FRAME_STDIN_EOF, 0, &[]) {
-                let _ = tx_stream.write_all_deadline(&eof, Some(deadline));
+                let _ = tx_stream.write_all_deadline(&eof, deadline);
             }
         })
         .ok();
@@ -398,7 +405,7 @@ pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<Exe
     let mut loop_err: Option<wasmtime::Error> = None;
 
     loop {
-        match read_frame(&stream, Some(deadline)) {
+        match read_frame(&stream, deadline) {
             Ok((ftype, flags, payload)) => match ftype {
                 FRAME_DATA => {
                     if stdout.len() + payload.len() > max_buf {
@@ -447,7 +454,7 @@ pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<Exe
                 abort_exec(&stream);
                 loop_err = Some(format_err!(
                     "kwtty: command timed out after {} ms",
-                    timeout.as_millis()
+                    begun.elapsed().as_millis()
                 ));
                 break;
             }
