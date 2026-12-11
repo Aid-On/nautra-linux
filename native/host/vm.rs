@@ -1476,7 +1476,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
     linker.func_wrap(
         "unkernel",
         "kw_host_jit_compile",
-        |mut caller: Caller<'_, TaskStore>, ptr: i64, len: i64, slot: i32, flags: i32| -> i32 {
+        |mut caller: Caller<'_, TaskStore>, ptr: i64, len: i64, slot: i32, _flags: i32| -> i32 {
             let vm = caller.data().vm.clone();
             let Some(range) = vm.buffer(
                 ptr as u64,
@@ -1494,11 +1494,9 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let rc = vm.cpus[caller.data().cpu_id].jit.compile(
                 &mut caller,
                 &vm.engine,
-                &vm.memory,
                 &mut task_jit,
-                &wasm_bytes,
+                wasm_bytes,
                 slot as u32,
-                flags,
             );
             caller.data_mut().jit = task_jit;
             rc
@@ -2150,8 +2148,8 @@ fn instantiate_for_task(
     );
     store.limiter(|data| &mut data.limits);
     store.set_epoch_deadline(1);
-    store.epoch_deadline_callback(|store_ctx| {
-        let vm = &store_ctx.data().vm;
+    store.epoch_deadline_callback(|mut store_ctx| {
+        let vm = store_ctx.data().vm.clone();
         if vm.exited.load(Ordering::SeqCst) {
             return Err(format_err!("vm_exited"));
         }
@@ -2162,6 +2160,14 @@ fn instantiate_for_task(
                 return Err(format_err!("vm_timeout"));
             }
         }
+        // Something was compiled for a task that may not be switched from for long.
+        let cpu = &vm.cpus[store_ctx.data().cpu_id];
+        let mut task_jit = std::mem::take(&mut store_ctx.data_mut().jit);
+        let taken = cpu
+            .jit
+            .sync_task(&mut store_ctx, &vm.engine, &vm.memory, &mut task_jit);
+        store_ctx.data_mut().jit = task_jit;
+        taken?;
         Ok(UpdateDeadline::Continue(1))
     });
 
