@@ -2,8 +2,8 @@
 //! unpacking, and on-disk AOT compilation caching.
 
 use crate::host::kwpatch::BundleParts;
+use ring::digest::{digest, Context as Hasher, Digest, SHA256};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use wasmtime::error::Context;
 use wasmtime::{bail, format_err, Engine, Module, Result};
 
-#[path = "cache/native.rs"]
-mod native;
+#[path = "cache/kept.rs"]
+mod kept;
+use kept::{Boot, Kept};
 
 /// Pinned upstream `unkernel` release verified with this host ABI.
 pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261130-3ef745b";
@@ -160,7 +161,6 @@ pub struct ResolvedArtifacts {
     pub distro_path: Option<PathBuf>,
     pub(crate) distro_disk: Option<std::sync::Arc<File>>,
     pub cache_dir: PathBuf,
-    pub cwasm_path: PathBuf,
 }
 
 /// Default cache root (`$UNKERNEL_RS_CACHE_DIR` -> `$XDG_CACHE_HOME/unkernel-rs` -> `~/.cache/unkernel-rs` -> `%LOCALAPPDATA%\unkernel-rs\cache`).
@@ -282,15 +282,16 @@ fn read_cache_dir(directory: &Path) -> Result<Option<fs::ReadDir>> {
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex(&digest(&SHA256, bytes))
+}
+
+fn hex(digest: &Digest) -> String {
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut hasher = Sha256::new();
+    let mut hasher = Hasher::new(&SHA256);
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = f.read(&mut buf)?;
@@ -299,11 +300,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(hex(&hasher.finish()))
 }
 
 fn download_to_file(
@@ -325,7 +322,7 @@ fn download_to_file(
             Ok(resp) => {
                 let mut reader = resp.into_reader();
                 let mut out = tempfile::NamedTempFile::new_in(parent)?;
-                let mut hasher = Sha256::new();
+                let mut hasher = Hasher::new(&SHA256);
                 let mut buf = [0u8; 64 * 1024];
                 let mut size = 0u64;
                 loop {
@@ -347,11 +344,7 @@ fn download_to_file(
                 }
                 out.flush()?;
 
-                let got: String = hasher
-                    .finalize()
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
+                let got = hex(&hasher.finish());
                 if got != expected_sha256 {
                     last_err = Some(format!(
                         "{url}: SHA-256 mismatch (got {got}, expected {expected_sha256})"
@@ -386,6 +379,18 @@ pub fn resolve_bundle_path(
     Ok(resolve_bundle(explicit, cache_root, version, offline)?.0)
 }
 
+/// A bundle that was named by whoever starts the program, and that no digest is known of.
+fn given_bundle(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
+    if let Some(p) = explicit {
+        if !p.exists() {
+            bail!("bundle file not found: {}", p.display());
+        }
+        return Ok(Some(p.to_path_buf()));
+    }
+    let named = std::env::var_os("UNKERNEL_BUNDLE_PATH").map(PathBuf::from);
+    Ok(named.filter(|path| path.exists()))
+}
+
 fn resolve_bundle(
     explicit: Option<&Path>,
     cache_root: &Path,
@@ -393,19 +398,8 @@ fn resolve_bundle(
     offline: bool,
 ) -> Result<(PathBuf, Option<String>)> {
     validate_version(version)?;
-    if let Some(p) = explicit {
-        if !p.exists() {
-            bail!("bundle file not found: {}", p.display());
-        }
-        return Ok((p.to_path_buf(), None));
-    }
-    if let Ok(env_path) = std::env::var("UNKERNEL_BUNDLE_PATH") {
-        if !env_path.is_empty() {
-            let p = PathBuf::from(env_path);
-            if p.exists() {
-                return Ok((p, None));
-            }
-        }
+    if let Some(given) = given_bundle(explicit)? {
+        return Ok((given, None));
     }
 
     let ver_dir = cache_root.join(format!("v{version}"));
@@ -454,7 +448,7 @@ fn open_distro_disk(path: &Path, pin: Option<&str>) -> Result<std::sync::Arc<Fil
     };
     let mut source = source.take(MAX_DISTRO_BYTES + 1);
     let mut private = tempfile::tempfile()?;
-    let mut digest = Sha256::new();
+    let mut hasher = Hasher::new(&SHA256);
     let mut buffer = [0; 65536];
     let mut total = 0u64;
     loop {
@@ -466,10 +460,10 @@ fn open_distro_disk(path: &Path, pin: Option<&str>) -> Result<std::sync::Arc<Fil
         if total > MAX_DISTRO_BYTES {
             bail!("distro size exceeds limit");
         }
-        digest.update(&buffer[..n]);
+        hasher.update(&buffer[..n]);
         private.write_all(&buffer[..n])?;
     }
-    if format!("{:x}", digest.finalize()) != pin {
+    if hex(&hasher.finish()) != pin {
         bail!("distro image checksum mismatch");
     }
     Ok(std::sync::Arc::new(private))
@@ -653,8 +647,6 @@ pub fn prepare_artifacts_for_cpus(
     let ver_dir = cache_root.join(format!("v{version}"));
     fs::create_dir_all(&ver_dir).with_context(|| format!("mkdir {}", ver_dir.display()))?;
 
-    let (bundle_path, expected_sha) =
-        resolve_bundle(bundle_override, cache_root, version, offline)?;
     let distro_path = resolve_distro_path(
         distro_name,
         distro_file_override,
@@ -664,36 +656,61 @@ pub fn prepare_artifacts_for_cpus(
     )?;
 
     let t0 = Instant::now();
-    let mut bundle_bytes = Vec::new();
-    File::open(&bundle_path)?
-        .take(MAX_BUNDLE_BYTES + 1)
-        .read_to_end(&mut bundle_bytes)?;
-    if bundle_bytes.len() as u64 > MAX_BUNDLE_BYTES {
-        bail!("kernel bundle exceeds size limit");
-    }
-    let bundle_sha = sha256_hex(&bundle_bytes);
-    if expected_sha.as_ref().is_some_and(|pin| pin != &bundle_sha) {
-        bail!("kernel bundle checksum mismatch");
-    }
-    // Keep the existing single-CPU filename for the pinned upstream kernel.
-    let cache_id = if bundle_sha == DEFAULT_BUNDLE_SHA256 {
-        &DEFAULT_SMP_SHA256[..12]
-    } else {
-        &bundle_sha
+    let kept = (cache_mode != KernelCacheMode::MemoryOnly)
+        .then(|| Kept::at(ver_dir.join("ready")))
+        .flatten();
+    let name = |bundle_sha: &str| {
+        format!(
+            "{bundle_sha}-wt48-mg1-wait2-{}-ep{}",
+            std::env::consts::ARCH,
+            u8::from(epoch_enabled),
+        )
     };
-    let smp = cpus > 1;
-    let cwasm_path = ver_dir.join(format!(
-        "unkernel-smp-{cache_id}-wt48-mg1-wait2-{}-ep{}.cwasm",
-        std::env::consts::ARCH,
-        u8::from(epoch_enabled),
-    ));
-    let parts = BundleParts::parse(&bundle_bytes)?;
-    let (module, from_cwasm_cache) = load_or_compile(engine, &cwasm_path, cache_mode, || {
-        let wasm = crate::host::kwpatch::ensure_mutable_globals_exported(&parts.smp_kernel()?)?;
-        let wasm = crate::host::kernel_wait::interruptible_kernel(&wasm)?;
-        Module::new(engine, wasm)
-    })?;
-    if smp && module.get_export("kw_secondary_entry").is_none() {
+    let ready = match (&kept, cache_mode) {
+        (Some(kept), KernelCacheMode::Reuse) if given_bundle(bundle_override)?.is_none() => {
+            let name = name(&bundle_pin(version)?);
+            kept.boot(&name).zip(kept.module(engine, &name))
+        }
+        _ => None,
+    };
+    let (boot, module, from_cwasm_cache) = match ready {
+        Some((boot, module)) => (boot, module, true),
+        None => {
+            let (bundle_path, expected_sha) =
+                resolve_bundle(bundle_override, cache_root, version, offline)?;
+            let mut bundle_bytes = Vec::new();
+            File::open(&bundle_path)?
+                .take(MAX_BUNDLE_BYTES + 1)
+                .read_to_end(&mut bundle_bytes)?;
+            if bundle_bytes.len() as u64 > MAX_BUNDLE_BYTES {
+                bail!("kernel bundle exceeds size limit");
+            }
+            let bundle_sha = sha256_hex(&bundle_bytes);
+            if expected_sha.as_ref().is_some_and(|pin| pin != &bundle_sha) {
+                bail!("kernel bundle checksum mismatch");
+            }
+            let name = name(&bundle_sha);
+            let parts = BundleParts::parse(&bundle_bytes)?;
+            let (module, reused) =
+                load_or_compile(engine, kept.as_ref(), &name, cache_mode, || {
+                    let wasm = crate::host::kwpatch::ensure_mutable_globals_exported(
+                        &parts.smp_kernel()?,
+                    )?;
+                    let wasm = crate::host::kernel_wait::interruptible_kernel(&wasm)?;
+                    Module::new(engine, wasm)
+                })?;
+            let boot = Boot {
+                cmdline: parts.cmdline.to_owned(),
+                datadisk: parts.datadisk.to_vec(),
+                initrd: parts.initrd.to_vec(),
+            };
+            if let Some(kept) = &kept {
+                kept.keep_boot(&name, &boot);
+            }
+            (boot, module, reused)
+        }
+    };
+    if cpus > 1 && module.get_export("kw_secondary_entry").is_none() {
         bail!("multiple vCPUs require an SMP kernel exporting kw_secondary_entry");
     }
 
@@ -702,9 +719,9 @@ pub fn prepare_artifacts_for_cpus(
         module,
         from_cwasm_cache,
         load_ms,
-        initrd: parts.initrd.to_vec(),
-        datadisk_template: parts.datadisk.to_vec(),
-        cmdline: parts.cmdline.to_owned(),
+        initrd: boot.initrd,
+        datadisk_template: boot.datadisk,
+        cmdline: boot.cmdline,
         distro_disk: distro_path
             .as_deref()
             .map(|path| {
@@ -720,31 +737,26 @@ pub fn prepare_artifacts_for_cpus(
             .transpose()?,
         distro_path,
         cache_dir: ver_dir,
-        cwasm_path,
     })
 }
 
 fn load_or_compile(
     engine: &Engine,
-    cache_path: &Path,
+    kept: Option<&Kept>,
+    name: &str,
     mode: KernelCacheMode,
     compile: impl FnOnce() -> Result<Module>,
 ) -> Result<(Module, bool)> {
-    if mode == KernelCacheMode::MemoryOnly {
-        return Ok((compile()?, false));
-    }
-    let Some(key) = native::key_for(cache_path) else {
+    let Some(kept) = kept else {
         return Ok((compile()?, false));
     };
     if mode == KernelCacheMode::Reuse {
-        if let Some(module) = native::load(engine, cache_path, &key) {
+        if let Some(module) = kept.module(engine, name) {
             return Ok((module, true));
         }
     }
     let module = compile()?;
-    if let Ok(serialized) = module.serialize() {
-        let _ = native::store(cache_path, &key, &serialized);
-    }
+    kept.keep_module(name, &module);
     Ok((module, false))
 }
 
@@ -786,35 +798,54 @@ mod tests {
     }
 
     #[test]
-    fn disk_cache_can_be_reused_rebuilt_or_bypassed() -> Result<()> {
-        use KernelCacheMode::{MemoryOnly, Rebuild, Reuse};
+    fn a_compiled_kernel_is_used_again_while_no_one_else_can_write_it() -> Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use KernelCacheMode::{Rebuild, Reuse};
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("kernel.cwasm");
+        let ready = dir.path().join("ready");
+        let kept = Kept::at(ready.clone()).expect("a directory of its own");
         let engine = Engine::default();
-        let compile = || Module::new(&engine, b"\0asm\x01\0\0\0");
-        assert!(!load_or_compile(&engine, &path, MemoryOnly, compile)?.1);
-        assert!(!path.exists());
-        assert!(!load_or_compile(&engine, &path, Reuse, compile)?.1);
-        if native::key_for(&path).is_none() {
-            // On hosts without a private key store every request compiles from Wasm.
-            assert!(!path.exists());
-            assert!(!load_or_compile(&engine, &path, Reuse, compile)?.1);
-            return Ok(());
-        }
-        let (_, hit) = load_or_compile(&Engine::default(), &path, Reuse, || {
-            bail!("unexpected miss")
-        })?;
-        assert!(hit);
-        let copied = dir.path().join("another-kernel.cwasm");
-        fs::copy(&path, &copied)?;
-        assert!(!load_or_compile(&engine, &copied, Reuse, compile)?.1);
-        let mut altered = fs::read(&path)?;
-        *altered.last_mut().unwrap() ^= 1;
-        fs::write(&path, altered)?;
-        assert!(!load_or_compile(&engine, &path, Reuse, compile)?.1);
-        assert!(!load_or_compile(&engine, &path, MemoryOnly, compile)?.1);
-        assert!(!load_or_compile(&engine, &path, Rebuild, compile)?.1);
+        let found = |mode| {
+            let compile = || Module::new(&engine, b"\0asm\x01\0\0\0");
+            load_or_compile(&engine, Some(&kept), "kernel", mode, compile).map(|made| made.1)
+        };
+        let allow = |path: &Path, mode| fs::set_permissions(path, PermissionsExt::from_mode(mode));
+        assert!(!found(Reuse)?);
+        assert!(found(Reuse)?);
+        assert!(!found(Rebuild)?);
+
+        let file = kept.path("kernel.cwasm");
+        allow(&file, 0o620)?;
+        assert!(!found(Reuse)?, "a file another user may write is not used");
+        assert!(found(Reuse)?, "and is replaced");
+        let elsewhere = dir.path().join("elsewhere");
+        fs::rename(&file, &elsewhere)?;
+        symlink(&elsewhere, &file)?;
+        assert!(!found(Reuse)?, "nor is a link");
+        fs::write(&file, b"not compiled code")?;
+        assert!(!found(Reuse)?);
+
+        allow(&ready, 0o770)?;
+        assert!(Kept::at(ready).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn what_a_kernel_boots_with_is_kept_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = Kept::at(dir.path().join("ready")).unwrap();
+        let boot = Boot {
+            cmdline: "console=hvc0".into(),
+            datadisk: vec![],
+            initrd: vec![7; 100],
+        };
+        assert_eq!(kept.boot("kernel"), None);
+        kept.keep_boot("kernel", &boot);
+        assert_eq!(kept.boot("kernel"), Some(boot));
+        let file = kept.path("kernel.boot");
+        let whole = fs::read(&file).unwrap();
+        fs::write(&file, &whole[..whole.len() - 1]).unwrap();
+        assert_eq!(kept.boot("kernel"), None);
     }
 
     #[test]
@@ -889,23 +920,6 @@ mod tests {
         assert!(download_to_file(std::slice::from_ref(&url), &bad_dest, &bad_sha, None).is_err());
         assert!(!bad_dest.exists());
         let _ = server.join();
-        Ok(())
-    }
-
-    #[test]
-    fn legacy_cwasm_magic_is_rejected_and_recompiled() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("legacy-kernel.cwasm");
-        let engine = Engine::default();
-        let compile = || Module::new(&engine, b"\0asm\x01\0\0\0");
-        // Seed a fake v1 ("UKCW1") cache file and confirm load_or_compile treats it as a miss.
-        fs::write(&path, b"UKCW1legacy-payload")?;
-        let (_, hit) = load_or_compile(&engine, &path, KernelCacheMode::Reuse, compile)?;
-        assert!(!hit);
-        if native::key_for(&path).is_some() {
-            let bytes = fs::read(&path)?;
-            assert!(bytes.starts_with(b"UKCW2"));
-        }
         Ok(())
     }
 }

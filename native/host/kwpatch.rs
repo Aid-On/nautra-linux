@@ -1,7 +1,7 @@
 //! Native Rust parser for `unkernel.wasm` bundle custom sections and `KWP1` kernel patches
 //! (`unkernel.kernel.smp.kwpatch`), eliminating any Node.js build/unpack dependency.
 
-use sha2::{Digest, Sha256};
+use ring::digest::{digest, SHA256};
 use std::collections::HashMap;
 use wasmtime::{bail, format_err, Result};
 
@@ -513,8 +513,8 @@ fn apply_kernel_patch(base: &[u8], patch: &[u8], verify: bool) -> Result<Vec<u8>
         );
     }
     if verify {
-        let got = Sha256::digest(base);
-        if got.as_slice() != base_sha256 {
+        let got = digest(&SHA256, base);
+        if got.as_ref() != base_sha256 {
             bail!("kernel patch: base SHA-256 mismatch");
         }
     }
@@ -602,8 +602,8 @@ fn apply_kernel_patch(base: &[u8], patch: &[u8], verify: bool) -> Result<Vec<u8>
         bail!("kernel patch: short output ({o} != {})", out.len());
     }
     if verify {
-        let got = Sha256::digest(&out);
-        if got.as_slice() != target_sha256 {
+        let got = digest(&SHA256, &out);
+        if got.as_ref() != target_sha256 {
             bail!("kernel patch: output SHA-256 mismatch");
         }
     }
@@ -900,7 +900,8 @@ mod tests {
         }
         let bundle = std::fs::read(&bundle_path).expect("read cached unkernel.wasm");
         let unpacked = unpack_smp_bundle(&bundle).expect("unpack_smp_bundle");
-        let hex: String = Sha256::digest(&unpacked.smp_wasm)
+        let hex: String = digest(&SHA256, &unpacked.smp_wasm)
+            .as_ref()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();

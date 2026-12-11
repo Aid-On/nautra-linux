@@ -81,4 +81,5 @@ jobs:
           retention-days: 3
       - run: .tools/almide/almide test src/
       - run: target/nautra-linux fetch
+      - run: python3 scripts/speed.py target/nautra-linux
       - run: cargo test --release --locked
