@@ -11,7 +11,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvError, Sender, TryRecvError};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use wasmtime::{bail, format_err, Result};
@@ -23,6 +23,9 @@ const MOST_FRAMES_UNATTACHED: usize = 8;
 const TO_ATTACH: Duration = Duration::from_secs(5);
 const TO_MOVE_A_FRAME: Duration = Duration::from_secs(30);
 const TO_ASK_AGAIN: Duration = Duration::from_secs(3600);
+/// How long a thread looks for the next message before it sleeps. Waking one
+/// takes as long as answering does.
+const TO_LOOK: Duration = Duration::from_micros(40);
 const HEADER: usize = 7;
 const MOST_FRAME: usize = 131_072;
 const ANSWERED_ATTACH: u8 = 105;
@@ -55,8 +58,20 @@ pub(super) fn finished(code: i32) {
     let _ = EVENTS.0.send((0, i64::from(code).to_le_bytes().to_vec()));
 }
 
+fn receive<T>(from: &Receiver<T>) -> std::result::Result<T, RecvError> {
+    let until = Instant::now() + TO_LOOK;
+    loop {
+        match from.try_recv() {
+            Ok(message) => return Ok(message),
+            Err(TryRecvError::Disconnected) => return Err(RecvError),
+            Err(TryRecvError::Empty) if Instant::now() < until => std::hint::spin_loop(),
+            Err(TryRecvError::Empty) => return from.recv(),
+        }
+    }
+}
+
 pub(super) fn next() -> Vec<u8> {
-    let event = EVENTS.1.lock().unwrap().recv();
+    let event = receive(&EVENTS.1.lock().unwrap());
     let (connection, frame) = event.expect("the sender is never dropped");
     let mut told = Vec::with_capacity(8 + frame.len());
     told.extend(connection.to_le_bytes());
@@ -180,7 +195,7 @@ impl Guest {
             if EVENTS.0.send((number, frame[..told].to_vec())).is_err() {
                 break;
             }
-            let Ok(answer) = answers.recv() else { break };
+            let Ok(answer) = receive(&answers) else { break };
             let answer = carry_out(answer, &frame);
             let attached = answer.get(4) == Some(&ANSWERED_ATTACH);
             let refused = attaches && !attached && unattached.is_some();
