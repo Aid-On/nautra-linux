@@ -3,7 +3,7 @@
 //! `StoreLimits`, `epoch_interruption`, and optional Landlock self-sandboxing.
 
 use crate::host::cache::{
-    default_cache_dir, prepare_artifacts_for_cpus, KernelCacheMode, DEFAULT_UNKERNEL_VERSION,
+    default_cache_dir, prepare_artifacts_for_cpus, KernelCacheMode, DEFAULT_KERNEL_VERSION,
 };
 use crate::host::disk::{create_disk_from_kwsparse, BlockDevice, DiskOverlay, DiskOverlayIndex};
 use crate::host::jit::{JitStats, SharedJitState, TaskJitState};
@@ -128,7 +128,7 @@ pub struct VmConfig {
     pub distro_file: Option<PathBuf>,
     pub bundle_file: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
-    pub unkernel_version: String,
+    pub kernel_version: String,
     pub offline: bool,
     pub rebuild_cache: bool,
     /// Compile solely from Wasm, bypassing native code stored on disk.
@@ -157,7 +157,7 @@ impl Default for VmConfig {
             distro_file: None,
             bundle_file: None,
             cache_dir: None,
-            unkernel_version: DEFAULT_UNKERNEL_VERSION.to_string(),
+            kernel_version: DEFAULT_KERNEL_VERSION.to_string(),
             offline: false,
             rebuild_cache: false,
             no_disk_cache: false,
@@ -369,7 +369,7 @@ impl RamSnapshot {
         let header = PortableRamHeader {
             no_disk_cache: self.base_config.no_disk_cache,
             cpus: self.base_config.cpus,
-            kernel_version: self.base_config.unkernel_version.clone(),
+            kernel_version: self.base_config.kernel_version.clone(),
             memory_bytes: self.memory_bytes,
             monotonic_ns: self.monotonic_ns,
             vsock_init: self.vsock_init,
@@ -455,7 +455,7 @@ impl RamSnapshot {
             bail!("invalid CPU count {} for RAM snapshot format", header.cpus);
         }
 
-        if header.kernel_version != local.unkernel_version {
+        if header.kernel_version != local.kernel_version {
             bail!("RAM checkpoint requires a matching locally selected kernel version");
         }
         if header.distro != local.distro {
@@ -747,7 +747,7 @@ impl VmState {
                     .unwrap_or_else(|| format_err!("kernel entry returned"));
                 if err.root_cause().to_string() != "task_dead" {
                     eprintln!(
-                        "[unkernel-rs] {}: {err:#}",
+                        "[nautra-linux] {}: {err:#}",
                         std::thread::current().name().unwrap()
                     );
                     vm.trigger_exit(254);
@@ -1038,7 +1038,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                     }
                     None => {
                         if !vm.exited.load(Ordering::SeqCst) {
-                            eprintln!("[unkernel-rs] fatal: switch to unknown task {next:#x}");
+                            eprintln!("[nautra-linux] fatal: switch to unknown task {next:#x}");
                             vm.trigger_exit(254);
                         }
                         return Err(format_err!("vm_exited"));
@@ -1115,7 +1115,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             {
                 bail!("cannot start vCPU {id}: shared kernel data is not initialized");
             }
-            vm.spawn_worker(format!("unkernel-cpu-{id}"), 2 << 20, move |vm| {
+            vm.spawn_worker(format!("nautra-linux-cpu-{id}"), 2 << 20, move |vm| {
                 let (mut store, instance, _) = instantiate_for_task(vm, cpu_id)?;
                 let entry = if vm.ram_restore {
                     "kw_secondary_resume"
@@ -1130,7 +1130,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         },
     )?;
     linker.func_wrap(
-        "unkernel_rs",
+        "nautra_linux",
         "atomic_wait32",
         |caller: Caller<'_, TaskStore>,
          base: u32,
@@ -1151,7 +1151,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         },
     )?;
     linker.func_wrap(
-        "unkernel_rs",
+        "nautra_linux",
         "atomic_wait64",
         |caller: Caller<'_, TaskStore>,
          base: u32,
@@ -2267,7 +2267,7 @@ struct ArtifactCacheKey {
     distro: Option<String>,
     distro_file: Option<PathBuf>,
     cache_root: PathBuf,
-    unkernel_version: String,
+    kernel_version: String,
     bundle_pin: Option<String>,
     distro_pin: Option<String>,
 }
@@ -2296,9 +2296,9 @@ fn load_cached_artifacts(
         distro: cfg.distro.clone(),
         distro_file: cfg.distro_file.clone(),
         cache_root: cache_root.to_path_buf(),
-        unkernel_version: cfg.unkernel_version.clone(),
-        distro_pin: std::env::var("UNKERNEL_RS_DISTRO_SHA256").ok(),
-        bundle_pin: std::env::var("UNKERNEL_RS_BUNDLE_SHA256").ok(),
+        kernel_version: cfg.kernel_version.clone(),
+        distro_pin: std::env::var("NAUTRA_LINUX_DISTRO_SHA256").ok(),
+        bundle_pin: std::env::var("NAUTRA_LINUX_BUNDLE_SHA256").ok(),
     };
 
     if !cfg.rebuild_cache {
@@ -2313,7 +2313,7 @@ fn load_cached_artifacts(
         cfg.distro.as_deref(),
         cfg.distro_file.as_deref(),
         cache_root,
-        &cfg.unkernel_version,
+        &cfg.kernel_version,
         cfg.offline,
         true,
         KernelCacheMode::from_options(cfg.rebuild_cache, cfg.no_disk_cache),
@@ -2520,7 +2520,7 @@ impl Vm {
         let (status_tx, status_rx) = mpsc::sync_channel::<Result<SandboxStatus>>(1);
         let (spawn_tx, spawn_rx) = mpsc::channel::<SpawnJob>();
         let spawner_handle = std::thread::Builder::new()
-            .name("unkernel-spawner".into())
+            .name("nautra-linux-spawner".into())
             .spawn(move || {
                 let status = if apply_sandbox {
                     match apply_landlock(&grants, false) {
@@ -2580,7 +2580,7 @@ impl Vm {
 
         // Background epoch ticker enforces hard VM timeout even during tight infinite loops
         if let Some(deadline) = vm_deadline {
-            state.spawn_worker("unkernel-epoch-ticker".into(), 2 << 20, move |st_tick| {
+            state.spawn_worker("nautra-linux-ticker".into(), 2 << 20, move |st_tick| {
                 while !st_tick.exited.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(50));
                     if st_tick.exited.load(Ordering::SeqCst) {
@@ -2606,7 +2606,7 @@ impl Vm {
         let (init_tx, init_rx) = mpsc::sync_channel::<()>(1);
         let t_boot = Instant::now();
         state
-            .spawn_worker("unkernel-boot".into(), 4 << 20, move |vm| {
+            .spawn_worker("nautra-linux-boot".into(), 4 << 20, move |vm| {
                 let (mut store, instance, _) = instantiate_for_task(vm, 0)?;
                 if is_ram_restore {
                     vm.clear_irqs();
@@ -2868,7 +2868,7 @@ mod tests {
     #[test]
     fn ram_runs_must_fit_the_declared_guest_once() -> Result<()> {
         let mut header: PortableRamHeader = serde_json::from_value(serde_json::json!({
-            "kernel_version": DEFAULT_UNKERNEL_VERSION, "memory_bytes": 48 << 20,
+            "kernel_version": DEFAULT_KERNEL_VERSION, "memory_bytes": 48 << 20,
             "monotonic_ns": 10, "run_meta": []
         }))?;
         header.run_meta = vec![(0, PIECE), ((48 << 20) - PIECE as u64, PIECE)];
@@ -2943,7 +2943,7 @@ mod tests {
 
     #[test]
     fn state_is_released_after_vm_shutdown() -> Result<()> {
-        let cached = default_cache_dir().join(format!("v{DEFAULT_UNKERNEL_VERSION}"));
+        let cached = default_cache_dir().join(format!("v{DEFAULT_KERNEL_VERSION}"));
         if !cached.join("unkernel.wasm").is_file() || !cached.join("alpine.erofs").is_file() {
             return Ok(());
         }
@@ -3081,7 +3081,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn sandboxed_vm_preserves_caller_thread() -> Result<()> {
-        let cached = default_cache_dir().join(format!("v{DEFAULT_UNKERNEL_VERSION}"));
+        let cached = default_cache_dir().join(format!("v{DEFAULT_KERNEL_VERSION}"));
         if !cached.join("unkernel.wasm").is_file() || !cached.join("alpine.erofs").is_file() {
             return Ok(());
         }

@@ -265,7 +265,7 @@ done
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn unkernel-rs wrap-mcp");
+        .expect("spawn nautra-linux wrap-mcp");
 
     {
         let stdin = child.stdin.as_mut().unwrap();

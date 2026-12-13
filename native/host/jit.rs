@@ -365,7 +365,7 @@ impl SharedJitState {
             let (engine, next) = (engine.clone(), next.clone());
             let compiled = self.compiled.clone();
             let _ = std::thread::Builder::new()
-                .name("unkernel-jit".into())
+                .name("nautra-linux-jit".into())
                 .spawn(move || compiled.work(&engine, &next));
         }
         blocks

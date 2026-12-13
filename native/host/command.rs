@@ -286,7 +286,7 @@ fn fetch(machine: &Machine) -> Result<i32> {
         machine.distro_name(),
         None,
         &machine.cache_dir.clone().unwrap_or_else(default_cache_dir),
-        &defaults.unkernel_version,
+        &defaults.kernel_version,
         machine.offline,
         true,
         KernelCacheMode::from_options(false, machine.no_disk_cache),

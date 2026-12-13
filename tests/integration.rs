@@ -132,7 +132,7 @@ fn persistent_disk_and_snapshot_cow() {
     let mut cfg1 = test_vm_config();
     cfg1.data_disk = Some(disk_path.clone());
     let vm1 = Vm::boot(cfg1).expect("boot VM 1 with fresh data disk");
-    let mut w = ExecOptions::shell("echo persisted-marker > /etc/unkernel_persist_test && sync");
+    let mut w = ExecOptions::shell("echo persisted-marker > /etc/nautra_persist_test && sync");
     w.user = Some("root".into());
     let r1 = vm1.exec(&w).expect("write persisted file");
     assert_eq!(r1.exit_code, Some(0), "stderr: {}", r1.stderr_lossy());
@@ -148,7 +148,7 @@ fn persistent_disk_and_snapshot_cow() {
     cfg2.data_disk_snapshot = true;
     let vm2 = Vm::boot(cfg2).expect("boot VM 2 in COW snapshot mode");
     let mut r_opts = ExecOptions::shell(
-        "cat /etc/unkernel_persist_test && echo cow-only > /etc/unkernel_cow_only && cat /etc/unkernel_cow_only",
+        "cat /etc/nautra_persist_test && echo cow-only > /etc/nautra_cow_only && cat /etc/nautra_cow_only",
     );
     r_opts.user = Some("root".into());
     let r2 = vm2.exec(&r_opts).expect("read persisted + write COW");
@@ -169,7 +169,7 @@ fn persistent_disk_and_snapshot_cow() {
     let vm3 = Vm::boot(cfg3).expect("boot VM 3 with clean COW snapshot");
     let r3 = vm3
         .exec(&ExecOptions::shell(
-            "cat /etc/unkernel_persist_test && test ! -e /etc/unkernel_cow_only && echo COW_CLEAN",
+            "cat /etc/nautra_persist_test && test ! -e /etc/nautra_cow_only && echo COW_CLEAN",
         ))
         .expect("verify COW immutability");
     assert_eq!(r3.exit_code, Some(0), "stderr: {}", r3.stderr_lossy());
@@ -249,7 +249,7 @@ fn check_ram_snapshot_roundtrip(cpus: u32) {
     );
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "unkernel-ram-snap-{}",
+        "nautra-linux-ram-snap-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

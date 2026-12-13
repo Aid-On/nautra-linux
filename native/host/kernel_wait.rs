@@ -51,12 +51,12 @@ impl Reencode for KernelWait {
         section: ImportSectionReader<'_>,
     ) -> Result<(), Error<Infallible>> {
         imports.import(
-            "unkernel_rs",
+            "nautra_linux",
             "atomic_wait32",
             EntityType::Function(self.wait32_type),
         );
         imports.import(
-            "unkernel_rs",
+            "nautra_linux",
             "atomic_wait64",
             EntityType::Function(self.wait64_type),
         );
@@ -181,10 +181,10 @@ mod tests {
                 Payload::ImportSection(reader) => {
                     for imp in reader.into_imports() {
                         let imp = imp?;
-                        if imp.module == "unkernel_rs" && imp.name == "atomic_wait32" {
+                        if imp.module == "nautra_linux" && imp.name == "atomic_wait32" {
                             saw_wait32_import = true;
                         }
-                        if imp.module == "unkernel_rs" && imp.name == "atomic_wait64" {
+                        if imp.module == "nautra_linux" && imp.name == "atomic_wait64" {
                             saw_wait64_import = true;
                         }
                     }

@@ -16,21 +16,21 @@ mod kept;
 use kept::{Boot, Kept};
 
 /// Pinned upstream `unkernel` release verified with this host ABI.
-pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261130-3ef745b";
+pub const DEFAULT_KERNEL_VERSION: &str = "0.3.0-261130-3ef745b";
 
-/// Expected SHA-256 of `unkernel.wasm` for `DEFAULT_UNKERNEL_VERSION`.
+/// Expected SHA-256 of `unkernel.wasm` for `DEFAULT_KERNEL_VERSION`.
 pub const DEFAULT_BUNDLE_SHA256: &str =
     "a0a4efd7c0d321fab7fb1d287659550586fc7aad0cd41c645fe0e3f090ba12ab";
 
-/// Expected SHA-256 of the unpacked SMP kernel for `DEFAULT_UNKERNEL_VERSION`.
+/// Expected SHA-256 of the unpacked SMP kernel for `DEFAULT_KERNEL_VERSION`.
 pub const DEFAULT_SMP_SHA256: &str =
     "c161c121f1fad75a4323f94025ef86c2d343e3248d4a9b0ee198150b3e55ceec";
 
-/// Expected SHA-256 of `alpine.erofs` for `DEFAULT_UNKERNEL_VERSION`.
+/// Expected SHA-256 of `alpine.erofs` for `DEFAULT_KERNEL_VERSION`.
 pub const DEFAULT_ALPINE_SHA256: &str =
     "b7f5c84d35dbcb999a8b59e57928fc3411e5f153d7cbf8422dd8efee60da15af";
 
-/// Expected SHA-256 of `debian.erofs` for `DEFAULT_UNKERNEL_VERSION`.
+/// Expected SHA-256 of `debian.erofs` for `DEFAULT_KERNEL_VERSION`.
 pub const DEFAULT_DEBIAN_SHA256: &str =
     "3287d779063081d036e1e616ef0b41c601736ad46ad778ad048644a26eaa7450";
 
@@ -46,7 +46,7 @@ fn http_agent() -> ureq::Agent {
         .timeout_connect(HTTP_CONNECT_TIMEOUT)
         .timeout_read(HTTP_READ_TIMEOUT)
         .timeout_write(HTTP_WRITE_TIMEOUT)
-        .user_agent("unkernel-rs/0.11")
+        .user_agent("nautra-linux")
         .build()
 }
 
@@ -56,17 +56,17 @@ fn parse_artifact_base_url(raw: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     let parsed = url::Url::parse(trimmed)
-        .with_context(|| format!("invalid UNKERNEL_RS_ARTIFACT_BASE_URL {trimmed:?}"))?;
+        .with_context(|| format!("invalid NAUTRA_LINUX_ARTIFACT_BASE_URL {trimmed:?}"))?;
     match parsed.scheme() {
         "http" | "https" => Ok(Some(trimmed.trim_end_matches('/').to_string())),
         scheme => {
-            bail!("UNKERNEL_RS_ARTIFACT_BASE_URL must use http or https scheme (got {scheme:?})")
+            bail!("NAUTRA_LINUX_ARTIFACT_BASE_URL must use http or https scheme (got {scheme:?})")
         }
     }
 }
 
 fn artifact_base_url() -> Result<Option<String>> {
-    match std::env::var("UNKERNEL_RS_ARTIFACT_BASE_URL") {
+    match std::env::var("NAUTRA_LINUX_ARTIFACT_BASE_URL") {
         Ok(raw) => parse_artifact_base_url(&raw),
         Err(_) => Ok(None),
     }
@@ -101,19 +101,19 @@ fn validate_version(version: &str) -> Result<()> {
         || version.contains("..")
         || version.ends_with('.')
     {
-        bail!("invalid unkernel version");
+        bail!("invalid kernel version");
     }
     Ok(())
 }
 
 fn bundle_pin(version: &str) -> Result<String> {
-    if version == DEFAULT_UNKERNEL_VERSION {
+    if version == DEFAULT_KERNEL_VERSION {
         return Ok(DEFAULT_BUNDLE_SHA256.into());
     }
-    let pin = std::env::var("UNKERNEL_RS_BUNDLE_SHA256").unwrap_or_default();
+    let pin = std::env::var("NAUTRA_LINUX_BUNDLE_SHA256").unwrap_or_default();
     if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!(
-            "set UNKERNEL_RS_BUNDLE_SHA256 to a trusted SHA-256 for version {version}, or supply a verified local --bundle"
+            "set NAUTRA_LINUX_BUNDLE_SHA256 to a trusted SHA-256 for version {version}, or supply a verified local --bundle"
         );
     }
     Ok(pin.to_ascii_lowercase())
@@ -163,36 +163,36 @@ pub struct ResolvedArtifacts {
     pub cache_dir: PathBuf,
 }
 
-/// Default cache root (`$UNKERNEL_RS_CACHE_DIR` -> `$XDG_CACHE_HOME/unkernel-rs` -> `~/.cache/unkernel-rs` -> `%LOCALAPPDATA%\unkernel-rs\cache`).
+/// Default cache root (`$NAUTRA_LINUX_CACHE_DIR` -> `$XDG_CACHE_HOME/nautra-linux` -> `~/.cache/nautra-linux` -> `%LOCALAPPDATA%\nautra-linux\cache`).
 pub fn default_cache_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("UNKERNEL_RS_CACHE_DIR") {
+    if let Ok(dir) = std::env::var("NAUTRA_LINUX_CACHE_DIR") {
         if !dir.is_empty() {
             return PathBuf::from(dir);
         }
     }
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
         if Path::new(&xdg).is_absolute() {
-            return PathBuf::from(xdg).join("unkernel-rs");
+            return PathBuf::from(xdg).join("nautra-linux");
         }
     }
     if let Ok(home) = std::env::var("HOME") {
         if !home.is_empty() {
-            return PathBuf::from(home).join(".cache").join("unkernel-rs");
+            return PathBuf::from(home).join(".cache").join("nautra-linux");
         }
     }
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         if !local_app_data.is_empty() {
             return PathBuf::from(local_app_data)
-                .join("unkernel-rs")
+                .join("nautra-linux")
                 .join("cache");
         }
     }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         if !profile.is_empty() {
-            return PathBuf::from(profile).join(".cache").join("unkernel-rs");
+            return PathBuf::from(profile).join(".cache").join("nautra-linux");
         }
     }
-    std::env::temp_dir().join("unkernel-rs-cache")
+    std::env::temp_dir().join("nautra-linux-cache")
 }
 
 fn upstream_unkernel_cache_root() -> Option<PathBuf> {
@@ -413,7 +413,7 @@ fn resolve_bundle(
 
     if offline {
         bail!(
-            "unkernel.wasm not cached at {} and --offline is set (pass --bundle PATH or run `unkernel-rs fetch`)",
+            "the kernel is not cached at {} and --offline is set (pass --bundle PATH or run `nautra-linux fetch`)",
             cached.display()
         );
     }
@@ -426,13 +426,13 @@ fn resolve_bundle(
 
 fn distro_pin(version: &str, name: &str) -> Result<String> {
     match (version, name) {
-        (DEFAULT_UNKERNEL_VERSION, "alpine") => Ok(DEFAULT_ALPINE_SHA256.into()),
-        (DEFAULT_UNKERNEL_VERSION, "debian") => Ok(DEFAULT_DEBIAN_SHA256.into()),
+        (DEFAULT_KERNEL_VERSION, "alpine") => Ok(DEFAULT_ALPINE_SHA256.into()),
+        (DEFAULT_KERNEL_VERSION, "debian") => Ok(DEFAULT_DEBIAN_SHA256.into()),
         _ => {
-            let pin = std::env::var("UNKERNEL_RS_DISTRO_SHA256").unwrap_or_default();
+            let pin = std::env::var("NAUTRA_LINUX_DISTRO_SHA256").unwrap_or_default();
             if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
                 bail!(
-                    "set UNKERNEL_RS_DISTRO_SHA256 to an independently trusted digest for {name} {version}, or supply --distro-file"
+                    "set NAUTRA_LINUX_DISTRO_SHA256 to an independently trusted digest for {name} {version}, or supply --distro-file"
                 );
             }
             Ok(pin.to_ascii_lowercase())
@@ -501,13 +501,13 @@ pub fn resolve_distro_path(
     let base = distro_base_url(version, base_override.as_deref());
     let pin = distro_pin(version, name)?;
     let entry = match (version, name) {
-        (DEFAULT_UNKERNEL_VERSION, "alpine") => DistroEntry {
+        (DEFAULT_KERNEL_VERSION, "alpine") => DistroEntry {
             name: name.into(),
             file: "alpine.erofs".into(),
             size: 4_046_848,
             sha256: DEFAULT_ALPINE_SHA256.into(),
         },
-        (DEFAULT_UNKERNEL_VERSION, "debian") => DistroEntry {
+        (DEFAULT_KERNEL_VERSION, "debian") => DistroEntry {
             name: name.into(),
             file: "debian.erofs".into(),
             size: 77_791_232,
@@ -545,7 +545,7 @@ pub fn resolve_distro_path(
 
     if offline {
         bail!(
-            "no verified cached image for {name:?} in {} (run `unkernel-rs fetch` or pass --distro-file PATH)",
+            "no verified cached image for {name:?} in {} (run `nautra-linux fetch` or pass --distro-file PATH)",
             ver_dir.display()
         );
     }
@@ -850,7 +850,7 @@ mod tests {
 
     #[test]
     fn release_versions_are_single_cache_components() {
-        assert!(validate_version(DEFAULT_UNKERNEL_VERSION).is_ok());
+        assert!(validate_version(DEFAULT_KERNEL_VERSION).is_ok());
         for version in ["", "../local", "1/test", "1\\test", "1?x", "1."] {
             assert!(validate_version(version).is_err());
         }
