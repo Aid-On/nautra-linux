@@ -8,3 +8,7 @@ Copyright 2026 Nils Jannasch, and its contributors, Matias Hiltunen among them.
 unkernel-rs is licensed under MIT or Apache-2.0, at your option, and so is
 this. LICENSE-MIT is its own file, unchanged. The files taken from it have
 been changed since; the first commit here holds them as they were.
+
+The Linux kernel a guest boots is unkernel (https://github.com/pithings/unkernel),
+GPL-2.0-only. It is not in this repository or in its releases. It is fetched,
+unchanged, from where it is published.

@@ -883,7 +883,7 @@ mod tests {
         assert!(end_at(usize::MAX, 1, 16).is_err());
     }
 
-    use crate::host::cache::{default_cache_dir, DEFAULT_SMP_SHA256, DEFAULT_UNKERNEL_VERSION};
+    use crate::host::cache::{default_cache_dir, DEFAULT_KERNEL_VERSION, DEFAULT_SMP_SHA256};
 
     #[test]
     fn rejects_invalid_wasm_header() {
@@ -893,7 +893,7 @@ mod tests {
     #[test]
     fn unpack_cached_unkernel_bundle_matches_pinned_smp_sha256() {
         let bundle_path = default_cache_dir()
-            .join(format!("v{DEFAULT_UNKERNEL_VERSION}"))
+            .join(format!("v{DEFAULT_KERNEL_VERSION}"))
             .join("unkernel.wasm");
         if !bundle_path.exists() {
             return;

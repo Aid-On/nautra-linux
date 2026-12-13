@@ -9,13 +9,7 @@ as a program by itself as well, for its tests.
 It is not for use on its own. What decides where a guest may go, and what
 keeps a secret out of it, is in Nautra.
 
-## Where it comes from
-
-It was made from [unkernel-rs](https://github.com/NJannasch/unkernel-rs)
-0.11.3, by Nils Jannasch and its contributors. The first commit holds their
-sources as they were, and what comes after is ours. unkernel-rs is a general
-tool for running such guests and is developed on its own: for anything but
-Nautra, use that.
+## State
 
 It is becoming a program in [Almide](https://github.com/almide/almide), a
 part at a time. Done are the command's entry (`src/mod.almd`) and shared
@@ -69,11 +63,11 @@ stream to its own standard input and output, and starts nothing in the guest.
 
 ## The kernel
 
-It is [unkernel](https://github.com/pithings/unkernel), Linux compiled to
-WebAssembly, under GPL-2.0-only. It is not in this repository or in its
-releases: it is fetched from where it is published and checked against a
-SHA-256 written in `native/host/cache.rs`.
+It is Linux compiled to WebAssembly, under GPL-2.0-only. It is not in this
+repository or in its releases: it is fetched from where it is published and
+checked against a SHA-256 written in `native/host/cache.rs`.
 
 ## License
 
-MIT or Apache-2.0, at your option. See [NOTICE](NOTICE).
+MIT or Apache-2.0, at your option. Parts come from other projects; [NOTICE](NOTICE)
+names them, their authors and their terms.
